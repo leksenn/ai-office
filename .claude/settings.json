@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Write(./.env)",
+      "Write(./.env.*)",
+      "Read(./secrets/**)",
+      "Bash(alembic downgrade*)",
+      "Bash(docker compose down -v*)"
+    ],
+    "ask": [
+      "Write(./alembic/versions/**)",
+      "Bash(alembic upgrade*)",
+      "Bash(alembic revision*)",
+      "Bash(git push*)",
+      "Bash(gh pr create*)",
+      "Bash(pip install*)",
+      "Bash(uv add*)"
+    ],
+    "allow": [
+      "Bash(git status)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(pytest*)",
+      "Bash(ruff check*)",
+      "Bash(ruff format*)",
+      "Bash(mypy*)",
+      "Bash(alembic history*)",
+      "Bash(alembic current*)",
+      "Bash(docker compose ps*)",
+      "Bash(docker compose logs*)",
+      "Bash(gh pr view*)",
+      "Bash(gh issue view*)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/session_context.py"],
+            "timeout": 15,
+            "statusMessage": "Читаю состояние репозитория"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/check_edit.py"],
+            "timeout": 120,
+            "statusMessage": "Проверяю инварианты проекта"
+          }
+        ]
+      }
+    ]
+  }
+}

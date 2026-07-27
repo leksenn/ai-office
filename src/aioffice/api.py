@@ -2,6 +2,7 @@
 
 ВНИМАНИЕ: до модуля аутентификации API непригоден для публичного развёртывания.
 """
+
 from __future__ import annotations
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -54,19 +55,23 @@ def create_app(session_factory: sessionmaker) -> FastAPI:
         finally:
             session.close()
 
+    # Depends один раз здесь, не в дефолтах аргументов (B008); get_session — локальное
+    # замыкание, поэтому Annotated со строковыми аннотациями (PEP 563) непригоден.
+    session_dep = Depends(get_session)
+
     @app.get("/health")
     def health() -> dict:
         return {"status": "ok"}
 
     @app.post("/businesses", status_code=201)
-    def create_business(payload: BusinessIn, session: Session = Depends(get_session)) -> dict:
+    def create_business(payload: BusinessIn, session: Session = session_dep) -> dict:
         business = Business(**payload.model_dump())
         session.add(business)
         session.flush()
         return {"business_id": business.id}
 
     @app.post("/deals", status_code=201, response_model=DealOut)
-    def create_deal(payload: DealIn, session: Session = Depends(get_session)) -> DealOut:
+    def create_deal(payload: DealIn, session: Session = session_dep) -> DealOut:
         business = session.get(Business, payload.business_id)
         if business is None:
             raise HTTPException(status_code=404, detail="Бизнес не найден")

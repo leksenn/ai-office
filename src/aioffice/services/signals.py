@@ -1,4 +1,5 @@
 """Сигнальная шина. FR-7: сигнал — факт без вывода."""
+
 from __future__ import annotations
 
 from sqlalchemy.orm import Session

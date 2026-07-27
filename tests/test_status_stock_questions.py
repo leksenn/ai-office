@@ -1,5 +1,6 @@
 """FR-4 (статусы), FR-7 (сигнал без вывода), FR-8 (один активный вопрос),
 FR-9 (мультитенантность), FR-10 (аудит)."""
+
 from __future__ import annotations
 
 import pytest
@@ -10,12 +11,18 @@ from aioffice.services import deals, questions, signals, stock
 
 
 def _deal(session, business, **kw):
-    defaults = dict(product_name="Товар", qty=1, unit_price_minor=100_000, initial_stock=10)
+    defaults = {
+        "product_name": "Товар",
+        "qty": 1,
+        "unit_price_minor": 100_000,
+        "initial_stock": 10,
+    }
     defaults.update(kw)
     return deals.create_deal_with_product(session, business, **defaults)
 
 
 # ---------- FR-4: статусная цепочка ----------
+
 
 def test_happy_path_statuses(session, business):
     d = _deal(session, business).deal
@@ -47,15 +54,20 @@ def test_return_branch(session, business):
 
 # ---------- FR-7: сигнал без вывода ----------
 
+
 def test_signal_with_conclusion_rejected(session, business):
     with pytest.raises(signals.ConclusionInSignalError):
         signals.emit(
-            session, business.id, "purchaser", "slow_sales",
+            session,
+            business.id,
+            "purchaser",
+            "slow_sales",
             {"product_id": 1, "conclusion": "деньги заморожены"},
         )
 
 
 # ---------- FR-8: один активный вопрос ----------
+
 
 def test_single_active_question(session, business):
     questions.ask(session, business.id, "purchaser", "Вопрос А?", priority=5)
@@ -72,6 +84,7 @@ def test_single_active_question(session, business):
 
 # ---------- FR-9: мультитенантность ----------
 
+
 def test_business_isolation(session, business):
     other = Business(
         name="Салон Веры", btype="services", country="US", currency="USD", owner_name="Вера"
@@ -80,7 +93,11 @@ def test_business_isolation(session, business):
     session.flush()
     r1 = _deal(session, business, product_name="Кроссовки")
     r2 = deals.create_deal_with_product(
-        session, other, product_name="Кроссовки", qty=1, unit_price_minor=4_000,
+        session,
+        other,
+        product_name="Кроссовки",
+        qty=1,
+        unit_price_minor=4_000,
         initial_stock=3,
     )
     assert r1.product.id != r2.product.id  # одно имя — разные позиции у разных бизнесов
@@ -89,6 +106,7 @@ def test_business_isolation(session, business):
 
 
 # ---------- FR-10: аудит ----------
+
 
 def test_audit_written(session, business):
     d = _deal(session, business).deal
@@ -102,9 +120,14 @@ def test_audit_written(session, business):
 
 # ---------- FR-2: остаток из движений ----------
 
+
 def test_stock_unknown_vs_zero(session, business):
     r = deals.create_deal_with_product(
-        session, business, product_name="Пояс", qty=1, unit_price_minor=10_000,
+        session,
+        business,
+        product_name="Пояс",
+        qty=1,
+        unit_price_minor=10_000,
     )
     assert stock.get_stock(session, business.id, r.product.id) is None  # неизвестен
     stock.add_movement(session, business.id, r.product.id, 0, "initial")

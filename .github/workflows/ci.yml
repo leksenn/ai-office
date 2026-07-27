@@ -9,7 +9,11 @@ jobs:
         with: { python-version: "3.13" }
       - run: pip install -e ".[dev]"
       - run: ruff check src tests
+      # AIOFFICE_REQUIRE_PG=1: pg-тесты (testcontainers) в CI обязательны — без Docker
+      # они падают, а не пропускаются; локально без переменной — автоматический skip.
       - run: pytest -q
+        env:
+          AIOFFICE_REQUIRE_PG: "1"
   secrets:
     runs-on: ubuntu-latest
     steps:

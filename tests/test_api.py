@@ -1,4 +1,5 @@
 """API-слой: health, создание бизнеса и сделки через HTTP."""
+
 from __future__ import annotations
 
 import pytest
@@ -20,8 +21,11 @@ def test_create_business_and_deal(client):
     biz = client.post(
         "/businesses",
         json={
-            "name": "Кроссовки от Лёхи", "btype": "goods", "country": "RU",
-            "currency": "RUB", "owner_name": "Лёха",
+            "name": "Кроссовки от Лёхи",
+            "btype": "goods",
+            "country": "RU",
+            "currency": "RUB",
+            "owner_name": "Лёха",
         },
     )
     assert biz.status_code == 201
@@ -30,9 +34,12 @@ def test_create_business_and_deal(client):
     deal = client.post(
         "/deals",
         json={
-            "business_id": business_id, "product_name": "Кроссовки Nike 42",
-            "qty": 1, "unit_price_minor": 500_000,
-            "cost_price_minor": 350_000, "initial_stock": 10,
+            "business_id": business_id,
+            "product_name": "Кроссовки Nike 42",
+            "qty": 1,
+            "unit_price_minor": 500_000,
+            "cost_price_minor": 350_000,
+            "initial_stock": 10,
         },
     )
     assert deal.status_code == 201
@@ -54,15 +61,20 @@ def test_deal_validation_422(client):
     biz = client.post(
         "/businesses",
         json={
-            "name": "Б", "btype": "goods", "country": "RU",
-            "currency": "RUB", "owner_name": "Б",
+            "name": "Б",
+            "btype": "goods",
+            "country": "RU",
+            "currency": "RUB",
+            "owner_name": "Б",
         },
     ).json()
     r = client.post(
         "/deals",
         json={
-            "business_id": biz["business_id"], "product_name": "X",
-            "qty": 0, "unit_price_minor": 100,
+            "business_id": biz["business_id"],
+            "product_name": "X",
+            "qty": 0,
+            "unit_price_minor": 100,
         },
     )
     assert r.status_code == 422

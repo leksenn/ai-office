@@ -1,4 +1,5 @@
 """Остатки. FR-2: нет движений — остаток НЕИЗВЕСТЕН (None), не ноль."""
+
 from __future__ import annotations
 
 from sqlalchemy import func, select
@@ -10,8 +11,9 @@ from aioffice.models import StockMovement
 def get_stock(session: Session, business_id: int, product_id: int) -> int | None:
     """Остаток = сумма дельт движений. None, если движений не было (слепая зона)."""
     count, total = session.execute(
-        select(func.count(StockMovement.id), func.coalesce(func.sum(StockMovement.qty_delta), 0))
-        .where(
+        select(
+            func.count(StockMovement.id), func.coalesce(func.sum(StockMovement.qty_delta), 0)
+        ).where(
             StockMovement.business_id == business_id,
             StockMovement.product_id == product_id,
         )
@@ -29,7 +31,14 @@ def add_movement(
     kind: str,
     deal_id: int | None = None,
 ) -> StockMovement:
-    if kind not in {"initial", "sale", "purchase", "correction"}:
+    if kind not in {
+        "initial",
+        "sale",
+        "purchase",
+        "correction",
+        "cancel_restock",
+        "return_restock",
+    }:
         raise ValueError(f"Неизвестный тип движения: {kind}")
     movement = StockMovement(
         business_id=business_id,

@@ -4,6 +4,7 @@
 NULL != 0: неизвестное значение — None, не ноль. FR-2.
 Каждая таблица несёт business_id — мультитенантность с первого дня. FR-9.
 """
+
 from __future__ import annotations
 
 import enum

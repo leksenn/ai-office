@@ -17,7 +17,7 @@ from pathlib import Path
 def git(*args: str) -> str:
     try:
         return subprocess.run(
-            ["git", *args], capture_output=True, text=True, timeout=5
+            ["git", *args], capture_output=True, text=True, timeout=5, check=False
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""

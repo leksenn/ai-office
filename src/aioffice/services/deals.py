@@ -1,4 +1,5 @@
 """Логист: сделка с товаром на лету, статусная цепочка. FR-1/3/4/5/6/10."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -8,15 +9,16 @@ from sqlalchemy.orm import Session
 
 from aioffice.models import (
     ALLOWED_TRANSITIONS,
-    AuditLog,
     Business,
     Deal,
     DealLine,
     DealStatus,
     Product,
     SignalUrgency,
+    StockMovement,
 )
-from aioffice.services import questions, signals, stock
+from aioffice.roles import purchaser
+from aioffice.services import audit, questions, signals, stock
 
 
 class CurrencyMismatchError(ValueError):
@@ -35,18 +37,6 @@ class DealResult:
     stock_after: int | None  # None — остаток неизвестен (FR-2)
     blind_spots: list[str] = field(default_factory=list)
     critical: list[str] = field(default_factory=list)
-
-
-def _audit(
-    session: Session, business_id: int, actor: str, action: str, entity: str, entity_id: int,
-    payload: dict | None = None,
-) -> None:
-    session.add(
-        AuditLog(
-            business_id=business_id, actor=actor, action=action,
-            entity=entity, entity_id=entity_id, payload=payload or {},
-        )
-    )
 
 
 def create_deal_with_product(
@@ -77,9 +67,7 @@ def create_deal_with_product(
 
     # Товар: get-or-create в рамках бизнеса (FR-1, FR-9).
     product = session.scalars(
-        select(Product).where(
-            Product.business_id == business.id, Product.name == product_name
-        )
+        select(Product).where(Product.business_id == business.id, Product.name == product_name)
     ).first()
     if product is None:
         product = Product(
@@ -121,13 +109,19 @@ def create_deal_with_product(
     if current is None:
         result.blind_spots.append("stock_unknown")
         signals.emit(
-            session, business.id, "purchaser", "stock_unknown",
+            session,
+            business.id,
+            "purchaser",
+            "stock_unknown",
             {"product_id": product.id, "product_name": product.name},
             SignalUrgency.consulting,
         )
         questions.ask(
-            session, business.id, "purchaser",
-            f"Сколько осталось «{product.name}» на складе?", priority=3,
+            session,
+            business.id,
+            "purchaser",
+            f"Сколько осталось «{product.name}» на складе?",
+            priority=3,
         )
     else:
         stock.add_movement(session, business.id, product.id, -qty, "sale", deal_id=deal.id)
@@ -135,7 +129,10 @@ def create_deal_with_product(
         if result.stock_after < 0:
             result.critical.append("sold_missing_stock")
             signals.emit(
-                session, business.id, "logist", "sold_missing_stock",
+                session,
+                business.id,
+                "logist",
+                "sold_missing_stock",
                 {
                     "product_id": product.id,
                     "product_name": product.name,
@@ -144,32 +141,115 @@ def create_deal_with_product(
                 },
                 SignalUrgency.critical,
             )
+        if current > 0 and result.stock_after <= 0:
+            # Событийная отсечка закупщика (FR-15); при втором подписчике — через шину.
+            purchaser.on_stock_depleted(session, business, product)
 
     # Маржа: только при известной закупке (FR-2, FR-6).
     if product.cost_price_minor is None:
         result.blind_spots.append("cost_price_unknown")
         signals.emit(
-            session, business.id, "purchaser", "cost_price_unknown",
+            session,
+            business.id,
+            "purchaser",
+            "cost_price_unknown",
             {"product_id": product.id, "product_name": product.name},
             SignalUrgency.consulting,
         )
         questions.ask(
-            session, business.id, "purchaser",
-            f"Почём закупаешь «{product.name}»? Без этого не посчитаю маржу.", priority=4,
+            session,
+            business.id,
+            "purchaser",
+            f"Почём закупаешь «{product.name}»? Без этого не посчитаю маржу.",
+            priority=4,
         )
     else:
         result.margin_minor = (unit_price_minor - product.cost_price_minor) * qty
 
-    _audit(
-        session, business.id, "logist", "deal_created", "deal", deal.id,
+    audit.record(
+        session,
+        business.id,
+        "logist",
+        "deal_created",
+        "deal",
+        deal.id,
         {"product_id": product.id, "qty": qty, "unit_price_minor": unit_price_minor},
     )
     session.flush()
     return result
 
 
+def _lines_with_products(session: Session, deal: Deal) -> list[tuple[DealLine, Product]]:
+    rows = session.execute(
+        select(DealLine, Product)
+        .join(Product, DealLine.product_id == Product.id)
+        .where(DealLine.deal_id == deal.id)
+    ).all()
+    return [(line, product) for line, product in rows]
+
+
+def _on_cancelled(session: Session, deal: Deal) -> None:
+    """FR-13: отмена — товар не уезжал, остаток возвращается автоматически."""
+    sale_movements = session.scalars(
+        select(StockMovement).where(StockMovement.deal_id == deal.id, StockMovement.kind == "sale")
+    ).all()
+    for movement in sale_movements:
+        stock.add_movement(
+            session,
+            deal.business_id,
+            movement.product_id,
+            -movement.qty_delta,
+            "cancel_restock",
+            deal_id=deal.id,
+        )
+    for line, product in _lines_with_products(session, deal):
+        signals.emit(
+            session,
+            deal.business_id,
+            "logist",
+            "deal_cancelled",
+            {
+                "deal_id": deal.id,
+                "product_id": product.id,
+                "product_name": product.name,
+                "qty": line.qty,
+            },
+            SignalUrgency.consulting,
+        )
+
+
+def _on_returned(session: Session, deal: Deal) -> None:
+    """FR-13: возврат может быть браком — приход только по подтверждению (правило 7)."""
+    for line, product in _lines_with_products(session, deal):
+        signals.emit(
+            session,
+            deal.business_id,
+            "logist",
+            "deal_returned",
+            {
+                "deal_id": deal.id,
+                "product_id": product.id,
+                "product_name": product.name,
+                "qty": line.qty,
+            },
+            SignalUrgency.consulting,
+        )
+        questions.ask(
+            session,
+            deal.business_id,
+            "purchaser",
+            f"Сделка №{deal.id} вернулась. Оприходовать «{product.name}» "
+            f"({line.qty} шт) обратно на склад?",
+            priority=2,
+        )
+
+
 def transition(session: Session, deal: Deal, new_status: DealStatus) -> Deal:
-    """Смена статуса строго по матрице логиста (FR-4) + аудит (FR-10)."""
+    """Смена статуса строго по матрице логиста (FR-4) + аудит (FR-10).
+
+    Ветки отмены/возврата (FR-13) — следствия собственной операции логиста,
+    симметрично sale-движению при создании сделки (правило 1 не нарушено).
+    """
     allowed = ALLOWED_TRANSITIONS[deal.status]
     if new_status not in allowed:
         raise InvalidTransition(
@@ -178,8 +258,17 @@ def transition(session: Session, deal: Deal, new_status: DealStatus) -> Deal:
         )
     old = deal.status
     deal.status = new_status
-    _audit(
-        session, deal.business_id, "logist", "status_changed", "deal", deal.id,
+    if new_status is DealStatus.cancelled:
+        _on_cancelled(session, deal)
+    elif new_status is DealStatus.returned:
+        _on_returned(session, deal)
+    audit.record(
+        session,
+        deal.business_id,
+        "logist",
+        "status_changed",
+        "deal",
+        deal.id,
         {"from": old.value, "to": new_status.value},
     )
     session.flush()

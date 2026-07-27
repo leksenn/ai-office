@@ -28,10 +28,10 @@ import sys
 from pathlib import Path
 
 # --- настройка --------------------------------------------------------------
-MODELS_DIR = "src/aioffice/models"          # где живут SQLAlchemy-модели
-ROLES_DIR = "src/aioffice/roles"            # где живут роли ядра
-LLM_ADAPTER_DIR = "src/aioffice/llm"        # единственное место, где можно звать LLM
-BASE_CLASSES = {"Base", "DeclarativeBase"}   # базовый класс моделей
+MODELS_DIR = "src/aioffice/models"  # где живут SQLAlchemy-модели
+ROLES_DIR = "src/aioffice/roles"  # где живут роли ядра
+LLM_ADAPTER_DIR = "src/aioffice/llm"  # единственное место, где можно звать LLM
+BASE_CLASSES = {"Base", "DeclarativeBase"}  # базовый класс моделей
 # модели, которым business_id не нужен по смыслу:
 MODELS_WITHOUT_TENANT = {"Business"}
 MONEY_WORDS = ("price", "amount", "cost", "sum", "total", "margin", "revenue")
@@ -71,7 +71,11 @@ def run_ruff(file: Path, root: Path) -> str | None:
         if candidate.exists():
             proc = subprocess.run(
                 [str(candidate), "check", str(file)],
-                cwd=root, capture_output=True, text=True, timeout=90,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
             )
             if proc.returncode != 0:
                 out = (proc.stdout + proc.stderr).strip()
@@ -161,7 +165,7 @@ def check_role_isolation(tree: ast.AST, relpath: str) -> list[str]:
         for mod in names:
             if not mod.startswith(module_prefix + "."):
                 continue
-            other = mod[len(module_prefix) + 1:].split(".")[0]
+            other = mod[len(module_prefix) + 1 :].split(".")[0]
             if other and other != own_role:
                 problems.append(
                     f"Роль не командует ролью: `{own_role}` импортирует "

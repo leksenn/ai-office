@@ -1,4 +1,5 @@
 """Очередь вопросов владельцу. FR-8: один активный вопрос на бизнес."""
+
 from __future__ import annotations
 
 from sqlalchemy import select

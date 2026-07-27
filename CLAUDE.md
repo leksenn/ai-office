@@ -8,7 +8,7 @@
 - Тесты: `pytest`
 - Один тест: `pytest tests/path::test_name -x`
 - Линт: `ruff check .` · формат: `ruff format .`
-- Типы: `mypy app`
+- Типы: `mypy src`
 - Миграции: `alembic revision --autogenerate -m "..."` → `alembic upgrade head`
 - Локально: `docker compose up -d postgres`
 
@@ -19,9 +19,9 @@
 
 - `src/aioffice/models.py — ` — SQLAlchemy-модели, слой данных
 - `src/aioffice/roles/<роль>.py (с итерации 3) — ` — роли ядра: детерминированный код, правила и арифметика
-- `app/consulting/` — консалтинг: сопоставление сигналов, паттерны, рекомендации
+- `src/aioffice/consulting/` — консалтинг: сопоставление сигналов, паттерны, рекомендации
 - `src/aioffice/llm/` — единственное место, где вызывается LLM
-- `app/connectors/` — каналы: manual, ozon, ebay, wb, amazon
+- `src/aioffice/connectors/` — каналы: manual, ozon, ebay, wb, amazon
 
 ## Железные правила
 

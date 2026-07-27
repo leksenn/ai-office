@@ -119,7 +119,7 @@ SessionStart-хук проверен на живом git-репозитории 
 
 - Сам запуск Claude Code с этим конфигом — нужна ваша машина.
 - ruff в тестах заменён заглушкой: проверялась логика хука, а не работа линтера.
-- Пути `src/aioffice/models`, `src/aioffice/roles`, `src/aioffice/llm`, `app/consulting` заданы по документам
+- Пути `src/aioffice/models`, `src/aioffice/roles`, `src/aioffice/llm`, `src/aioffice/consulting` заданы по документам
   проекта. Если структура репозитория окажется другой — поправьте константы в начале
   `check_edit.py` и поля `paths` в правилах, иначе проверки будут молчать.
 - Проверка «деньги не float» ищет `float`, `Float`, `Numeric` рядом с денежными

@@ -1,7 +1,7 @@
 ---
 paths:
   - "src/aioffice/llm/**"
-  - "app/consulting/**"
+  - "src/aioffice/consulting/**"
 ---
 # LLM и консалтинг
 

@@ -14,14 +14,46 @@ def ask(
     author_role: str,
     text: str,
     priority: int = 5,
+    *,
+    entity: str | None = None,
+    entity_id: int | None = None,
 ) -> Question:
-    """Положить вопрос в очередь (pending). Активацию решает activate_next."""
+    """Положить вопрос в очередь (pending). Активацию решает activate_next.
+
+    entity/entity_id — привязка к объекту, чтобы вопрос можно было закрыть
+    действием владельца, а не только текстовым ответом (см. close_for).
+    """
     question = Question(
-        business_id=business_id, author_role=author_role, text=text, priority=priority
+        business_id=business_id,
+        author_role=author_role,
+        text=text,
+        priority=priority,
+        entity=entity,
+        entity_id=entity_id,
     )
     session.add(question)
     session.flush()
     return question
+
+
+def close_for(session: Session, business_id: int, entity: str, entity_id: int) -> int:
+    """Закрыть вопросы по объекту: на них ответили действием. Возвращает число закрытых.
+
+    Без этого вопрос вида «оприходовать возврат?» остаётся активным и после
+    подтверждения — единственный слот FR-8 занят навсегда.
+    """
+    open_questions = session.scalars(
+        select(Question).where(
+            Question.business_id == business_id,
+            Question.entity == entity,
+            Question.entity_id == entity_id,
+            Question.status.in_((QuestionStatus.pending, QuestionStatus.active)),
+        )
+    ).all()
+    for question in open_questions:
+        question.status = QuestionStatus.answered
+    session.flush()
+    return len(open_questions)
 
 
 def get_active(session: Session, business_id: int) -> Question | None:

@@ -114,16 +114,26 @@ class DealLine(Base):
 
 
 class StockMovement(Base):
-    """Движение остатка: initial | sale | purchase | correction. Остаток = сумма дельт."""
+    """Движение остатка: initial | sale | purchase | correction. Остаток = сумма дельт.
+
+    Уникальность (deal_id, product_id, kind): одна сделка не может списать позицию
+    дважды и не может быть возвращена дважды. Гонка «проверил — записал» в двух
+    параллельных транзакциях останавливается СУБД, а не удачей планировщика.
+    Движения без сделки (initial/purchase/correction) под ограничение не попадают:
+    deal_id там NULL, а NULL уникальности не мешает.
+    """
 
     __tablename__ = "stock_movement"
+    __table_args__ = (
+        UniqueConstraint("deal_id", "product_id", "kind", name="uq_movement_deal_product_kind"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     business_id: Mapped[int] = mapped_column(ForeignKey("business.id"), index=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("product.id"), index=True)
     qty_delta: Mapped[int] = mapped_column(Integer)
     kind: Mapped[str] = mapped_column(String(20))
-    deal_id: Mapped[int | None] = mapped_column(ForeignKey("deal.id"), nullable=True)
+    deal_id: Mapped[int | None] = mapped_column(ForeignKey("deal.id"), nullable=True, index=True)
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -157,7 +167,15 @@ class QuestionStatus(str, enum.Enum):
 
 
 class Question(Base):
-    """Очередь вопросов владельцу: один активный на бизнес (FR-8)."""
+    """Очередь вопросов владельцу: один активный на бизнес (FR-8).
+
+    entity/entity_id — необязательная привязка к тому, чем вопрос закрывается.
+    Это предмет, а не таблица: `deal` (подтверждение возврата), `product_stock`
+    (инвентаризация), `product_cost` (пришедшая закупочная цена) — иначе
+    инвентаризация закрывала бы заодно и вопрос про цену. Вопрос, на который
+    ответили действием, снимается по этой привязке; без неё он занимает
+    единственный активный слот навсегда, и очередь встаёт.
+    """
 
     __tablename__ = "question"
 
@@ -165,6 +183,8 @@ class Question(Base):
     business_id: Mapped[int] = mapped_column(ForeignKey("business.id"), index=True)
     author_role: Mapped[str] = mapped_column(String(20))
     text: Mapped[str] = mapped_column(String(500))
+    entity: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    entity_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     priority: Mapped[int] = mapped_column(Integer, default=5)  # меньше = важнее
     status: Mapped[QuestionStatus] = mapped_column(
         Enum(QuestionStatus, native_enum=False), default=QuestionStatus.pending

@@ -4,7 +4,7 @@ FR-9 (мультитенантность), FR-10 (аудит)."""
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from aioffice.models import AuditLog, Business, DealStatus, QuestionStatus
 from aioffice.services import deals, questions, signals, stock
@@ -42,6 +42,23 @@ def test_terminal_status_is_final(session, business):
     deals.transition(session, d, DealStatus.cancelled)
     with pytest.raises(deals.InvalidTransition):
         deals.transition(session, d, DealStatus.paid)
+
+
+def test_fr4_matrix_checks_status_from_db_not_from_memory(session, business):
+    """Матрица проверяется по свежей строке, а не по объекту в памяти.
+
+    Иначе две транзакции проходят проверку обе: `created -> paid` и
+    `created -> cancelled` дают оплаченную сделку с товаром на полке. Здесь чужой
+    коммит имитируется прямым UPDATE мимо ORM — объект в памяти остаётся устаревшим.
+    """
+    d = _deal(session, business).deal
+    session.connection().execute(
+        text("UPDATE deal SET status = 'cancelled' WHERE id = :id"), {"id": d.id}
+    )
+    assert d.status is DealStatus.created  # объект не знает о чужой записи
+    with pytest.raises(deals.InvalidTransition):
+        deals.transition(session, d, DealStatus.paid)
+    assert d.status is DealStatus.cancelled  # статус перечитан из БД
 
 
 def test_return_branch(session, business):

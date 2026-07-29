@@ -92,6 +92,25 @@ def test_roles_do_not_import_each_other():
     assert violations == [], f"Роль импортирует роль: {violations}"
 
 
+def test_core_does_not_import_roles():
+    """Направление зависимостей: роли → ядро, и никогда обратно (core-roles §1).
+
+    Учётное ядро (services/, models.py) о ролях не знает: уведомляет их только
+    фактами-сигналами через шину. Импорт роли из ядра — то самое «роль командует
+    ролью», которое проявится позже, когда логист переедет в roles/. Слой входа
+    (api.py) под запрет не подпадает: он и есть точка сборки.
+    """
+    core = list((SRC / "services").glob("*.py")) + [SRC / "models.py"]
+    violations = [
+        f"{f.relative_to(SRC)} -> {imp}"
+        for f in core
+        if f.exists()
+        for imp in _imports_of(f)
+        if imp == "aioffice.roles" or imp.startswith("aioffice.roles.")
+    ]
+    assert violations == [], f"Ядро импортирует роль: {violations}"
+
+
 def test_llm_sdk_only_via_adapter():
     """Слой-адаптер LLM (dev-kickoff, раздел 2): SDK не разбредаются по коду."""
     violations = []

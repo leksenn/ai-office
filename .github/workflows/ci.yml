@@ -9,9 +9,29 @@ jobs:
         with: { python-version: "3.13" }
       - run: pip install -e ".[dev]"
       - run: ruff check src tests
-      # AIOFFICE_REQUIRE_PG=1: pg-тесты (testcontainers) в CI обязательны — без Docker
-      # они падают, а не пропускаются; локально без переменной — автоматический skip.
-      - run: pytest -q
+      - run: ruff format --check src tests
+      # Типы — часть процесса (CLAUDE.md «Команды»), а не локальная привычка:
+      # проверка, которой нет в CI, рано или поздно перестаёт выполняться.
+      - run: mypy src
+      - run: pytest -q -m "not pg"
+      # pg-тесты (testcontainers) в CI обязательны. Две независимые страховки:
+      # AIOFFICE_REQUIRE_PG=1 превращает skip в провал, а проверка отчёта ловит
+      # тихий пропуск и в том случае, если переменную когда-нибудь уберут.
+      - name: pg-инварианты (пропуск = провал сборки)
+        run: |
+          pytest -q -m pg --junitxml=pg-results.xml
+          python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse("pg-results.xml").getroot()
+          suites = root.findall("testsuite") or [root]
+          total = sum(int(s.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.get("skipped", 0)) for s in suites)
+          if total == 0 or skipped:
+              sys.exit(f"FR-18 не доказан: pg-тестов {total}, пропущено {skipped}")
+          print(f"pg-тестов выполнено: {total}")
+          PY
         env:
           AIOFFICE_REQUIRE_PG: "1"
   secrets:

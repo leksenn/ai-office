@@ -13,6 +13,7 @@
   FR-9  business_id в каждой модели (мультитенантность с первого дня)
   FR-7  сигнал не содержит вывода — выводы монополия консалтинга
   ---   роль не командует ролью: модуль роли не импортирует другую роль
+  ---   ядро (services/, models.py) не импортирует роли: только шина сигналов
   ---   LLM только через слой-адаптер src/aioffice/llm/
   ---   секреты не в коде
 
@@ -30,6 +31,9 @@ from pathlib import Path
 # --- настройка --------------------------------------------------------------
 MODELS_DIR = "src/aioffice/models"  # где живут SQLAlchemy-модели
 ROLES_DIR = "src/aioffice/roles"  # где живут роли ядра
+# учётное ядро: зовут все, само о ролях не знает (api.py — точка сборки, ему можно)
+CORE_PATHS = ("src/aioffice/services", "src/aioffice/models.py")
+SOURCE_ROOT = "src/"  # каталог исходников: в путях он есть, в именах модулей — нет
 LLM_ADAPTER_DIR = "src/aioffice/llm"  # единственное место, где можно звать LLM
 BASE_CLASSES = {"Base", "DeclarativeBase"}  # базовый класс моделей
 # модели, которым business_id не нужен по смыслу:
@@ -56,6 +60,11 @@ def read_input() -> dict:
 def block(reason: str) -> None:
     print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
     sys.exit(0)
+
+
+def module_prefix(directory: str) -> str:
+    """`src/aioffice/roles` -> `aioffice.roles`: в импортах каталога исходников нет."""
+    return directory.removeprefix(SOURCE_ROOT).replace("/", ".")
 
 
 def rel(path: Path, root: Path) -> str:
@@ -104,6 +113,20 @@ def check_money(tree: ast.AST) -> list[str]:
     return problems
 
 
+def _declares_any(node: ast.ClassDef, names: set[str]) -> bool:
+    """Объявлено ли в теле класса любое из имён — присваиванием или методом."""
+    for stmt in node.body:
+        if isinstance(stmt, ast.Assign):
+            if any(t.id in names for t in stmt.targets if isinstance(t, ast.Name)):
+                return True
+        elif isinstance(stmt, ast.AnnAssign):
+            if isinstance(stmt.target, ast.Name) and stmt.target.id in names:
+                return True
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in names:
+            return True  # declared_attr-метод
+    return False
+
+
 def check_tenant(tree: ast.AST, relpath: str) -> list[str]:
     """FR-9: у каждой модели есть business_id."""
     if not relpath.startswith(MODELS_DIR):
@@ -116,6 +139,12 @@ def check_tenant(tree: ast.AST, relpath: str) -> list[str]:
         if not bases & BASE_CLASSES:
             continue
         if node.name in MODELS_WITHOUT_TENANT:
+            continue
+        # Таблица — это класс с __tablename__ (или явным __table__). Сам декларативный
+        # Base и миксины таблицами не являются, требовать с них business_id бессмысленно.
+        # Форму объявления не угадываем: имя = ..., имя: тип = ..., declared_attr-метод —
+        # иначе заслон обходится сменой синтаксиса, а не решением.
+        if not _declares_any(node, {"__tablename__", "__table__"}):
             continue
         fields = {
             n.target.id
@@ -153,8 +182,8 @@ def check_role_isolation(tree: ast.AST, relpath: str) -> list[str]:
     roles_parts = Path(ROLES_DIR).parts
     if parts[: len(roles_parts)] != roles_parts or len(parts) <= len(roles_parts):
         return []
-    own_role = parts[len(roles_parts)]
-    module_prefix = ROLES_DIR.replace("/", ".")
+    own_role = parts[len(roles_parts)].removesuffix(".py")  # свой же подмодуль — не чужой
+    prefix = module_prefix(ROLES_DIR)
     problems = []
     for node in ast.walk(tree):
         names = []
@@ -163,15 +192,38 @@ def check_role_isolation(tree: ast.AST, relpath: str) -> list[str]:
         elif isinstance(node, ast.Import):
             names.extend(a.name for a in node.names)
         for mod in names:
-            if not mod.startswith(module_prefix + "."):
+            if not mod.startswith(prefix + "."):
                 continue
-            other = mod[len(module_prefix) + 1 :].split(".")[0]
+            other = mod[len(prefix) + 1 :].split(".")[0]
             if other and other != own_role:
                 problems.append(
                     f"Роль не командует ролью: `{own_role}` импортирует "
                     f"`{mod}`. Данные читаются через общий слой данных, "
                     f"мнения передаются сигналами наверх, кросс-ролевая "
                     f"логика живёт только в консалтинге."
+                )
+    return problems
+
+
+def check_core_independence(tree: ast.AST, relpath: str) -> list[str]:
+    """Ядро (services/, models.py) о ролях не знает — только шина сигналов."""
+    if not any(relpath.startswith(d) for d in CORE_PATHS):
+        return []
+    prefix = module_prefix(ROLES_DIR)
+    problems = []
+    for node in ast.walk(tree):
+        names = []
+        if isinstance(node, ast.ImportFrom) and node.module:
+            names.append(node.module)
+        elif isinstance(node, ast.Import):
+            names.extend(a.name for a in node.names)
+        for mod in names:
+            if mod == prefix or mod.startswith(prefix + "."):
+                problems.append(
+                    f"Ядро импортирует роль: `{relpath}` -> `{mod}`. Направление "
+                    f"зависимостей одностороннее: роли зовут ядро, ядро о ролях не "
+                    f"знает никогда. Уведомить роль можно только фактом-сигналом "
+                    f"через шину (core-roles §1)."
                 )
     return problems
 
@@ -238,6 +290,7 @@ def main() -> None:
     problems += check_tenant(tree, relpath)
     problems += check_signal_purity(source, relpath)
     problems += check_role_isolation(tree, relpath)
+    problems += check_core_independence(tree, relpath)
     problems += check_llm_adapter(tree, relpath)
     problems += check_secrets(source)
 

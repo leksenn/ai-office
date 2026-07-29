@@ -17,7 +17,6 @@ from aioffice.models import (
     SignalUrgency,
     StockMovement,
 )
-from aioffice.roles import purchaser
 from aioffice.services import audit, questions, signals, stock
 
 
@@ -65,9 +64,14 @@ def create_deal_with_product(
             f"Валюта сделки {currency} != валюты бизнеса {business.currency} (MVP)"
         )
 
-    # Товар: get-or-create в рамках бизнеса (FR-1, FR-9).
+    # Товар: get-or-create в рамках бизнеса (FR-1, FR-9). Найденная строка берётся
+    # под блокировку сразу: ниже по коду остаток читается и списывается, а между
+    # чтением и записью не должна протиснуться вторая продажа той же позиции
+    # (см. stock.lock_product). Только что созданную строку держит сам INSERT.
     product = session.scalars(
-        select(Product).where(Product.business_id == business.id, Product.name == product_name)
+        select(Product)
+        .where(Product.business_id == business.id, Product.name == product_name)
+        .with_for_update()
     ).first()
     if product is None:
         product = Product(
@@ -80,6 +84,8 @@ def create_deal_with_product(
         session.flush()
     elif cost_price_minor is not None and product.cost_price_minor is None:
         product.cost_price_minor = cost_price_minor  # слепая зона закрыта задним числом
+        # Вопрос «почём закупаешь?» получил ответ действием — снимаем его с очереди.
+        questions.close_for(session, business.id, "product_cost", product.id)
 
     # Начальный остаток — только если остаток ещё неизвестен (FR-2).
     if initial_stock is not None:
@@ -122,6 +128,11 @@ def create_deal_with_product(
             "purchaser",
             f"Сколько осталось «{product.name}» на складе?",
             priority=3,
+            # На этот вопрос отвечают инвентаризацией, а не текстом (FR-8):
+            # без привязки он занял бы единственный активный слот навсегда, и
+            # очередь вставала бы на первой же сделке нового бизнеса.
+            entity="product_stock",
+            entity_id=product.id,
         )
     else:
         stock.add_movement(session, business.id, product.id, -qty, "sale", deal_id=deal.id)
@@ -142,8 +153,22 @@ def create_deal_with_product(
                 SignalUrgency.critical,
             )
         if current > 0 and result.stock_after <= 0:
-            # Событийная отсечка закупщика (FR-15); при втором подписчике — через шину.
-            purchaser.on_stock_depleted(session, business, product)
+            # Отсечка: ядро кладёт факт в шину и на этом заканчивает. Кто и как на
+            # него ответит — не его дело: ядро о ролях не знает (core-roles §1).
+            # Обогащение упущенной выгодой делает закупщик в review() (FR-15).
+            signals.emit(
+                session,
+                business.id,
+                "logist",
+                "stock_depleted",
+                {
+                    "product_id": product.id,
+                    "product_name": product.name,
+                    "stock": result.stock_after,
+                    "qty_sold": qty,
+                },
+                SignalUrgency.consulting,
+            )
 
     # Маржа: только при известной закупке (FR-2, FR-6).
     if product.cost_price_minor is None:
@@ -162,6 +187,9 @@ def create_deal_with_product(
             "purchaser",
             f"Почём закупаешь «{product.name}»? Без этого не посчитаю маржу.",
             priority=4,
+            # Закрывается ценой, пришедшей со следующей сделкой, — тоже действием.
+            entity="product_cost",
+            entity_id=product.id,
         )
     else:
         result.margin_minor = (unit_price_minor - product.cost_price_minor) * qty
@@ -183,7 +211,7 @@ def _lines_with_products(session: Session, deal: Deal) -> list[tuple[DealLine, P
     rows = session.execute(
         select(DealLine, Product)
         .join(Product, DealLine.product_id == Product.id)
-        .where(DealLine.deal_id == deal.id)
+        .where(DealLine.business_id == deal.business_id, DealLine.deal_id == deal.id)
     ).all()
     return [(line, product) for line, product in rows]
 
@@ -191,8 +219,20 @@ def _lines_with_products(session: Session, deal: Deal) -> list[tuple[DealLine, P
 def _on_cancelled(session: Session, deal: Deal) -> None:
     """FR-13: отмена — товар не уезжал, остаток возвращается автоматически."""
     sale_movements = session.scalars(
-        select(StockMovement).where(StockMovement.deal_id == deal.id, StockMovement.kind == "sale")
+        select(StockMovement).where(
+            StockMovement.business_id == deal.business_id,
+            StockMovement.deal_id == deal.id,
+            StockMovement.kind == "sale",
+        )
     ).all()
+    # Разворот пишет в счётчик позиции — значит берёт его блокировку, хотя сам
+    # ничего от остатка не считает (stock.lock_product: правило про писателей, а не
+    # про читателей). Без неё параллельная продажа не увидит возвращённый товар,
+    # решит, что полка обнулилась, и наверх уйдёт отсечка, которой не было.
+    # Сделка уже под блокировкой — порядок «сделка → позиция» соблюдён; позиции
+    # блокируются по возрастанию id, чтобы две отмены не встали лицом к лицу.
+    for product_id in sorted({m.product_id for m in sale_movements}):
+        stock.lock_product(session, deal.business_id, product_id)
     for movement in sale_movements:
         stock.add_movement(
             session,
@@ -241,6 +281,8 @@ def _on_returned(session: Session, deal: Deal) -> None:
             f"Сделка №{deal.id} вернулась. Оприходовать «{product.name}» "
             f"({line.qty} шт) обратно на склад?",
             priority=2,
+            entity="deal",  # закроется подтверждением владельца, а не текстом
+            entity_id=deal.id,
         )
 
 
@@ -249,7 +291,15 @@ def transition(session: Session, deal: Deal, new_status: DealStatus) -> Deal:
 
     Ветки отмены/возврата (FR-13) — следствия собственной операции логиста,
     симметрично sale-движению при создании сделки (правило 1 не нарушено).
+
+    Строка сделки берётся под блокировку, и матрица проверяется по свежему статусу
+    из БД, а не по объекту в памяти. Иначе две транзакции проходят проверку обе:
+    `created -> paid` и `created -> cancelled` дают оплаченную сделку с товаром,
+    возвращённым на полку. На SQLite FOR UPDATE — no-op, но перечитывание статуса
+    работает и там. Развороты движений дополнительно держит СУБД
+    (uq_movement_deal_product_kind).
     """
+    session.refresh(deal, with_for_update=True)
     allowed = ALLOWED_TRANSITIONS[deal.status]
     if new_status not in allowed:
         raise InvalidTransition(

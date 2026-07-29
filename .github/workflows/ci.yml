@@ -39,6 +39,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Сканируем всю историю, а не диапазон пуша.
+      # Диапазон оставляет дыру: коммиты из пропущенного или упавшего прогона
+      # не проверит уже никто. А на первом пуше он ещё и неразрешим — action
+      # строит его как `<первый коммит>^..HEAD`, но первый коммит здесь корневой,
+      # родителя у него нет. Итог того прогона: просканировано 0 байт и отчёт
+      # «утечек не найдено» — сторож, соврaвший об успехе.
+      # Версия закреплена: незапиненный сторож меняет поведение сам по себе.
+      - name: gitleaks — вся история
+        run: |
+          set -euo pipefail
+          V=8.24.3
+          mkdir -p "$HOME/bin"
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${V}/gitleaks_${V}_linux_x64.tar.gz" \
+            | tar -xz -C "$HOME/bin" gitleaks
+          "$HOME/bin/gitleaks" version
+          "$HOME/bin/gitleaks" detect --source . --redact -v --exit-code 1 \
+            --report-format sarif --report-path results.sarif
+      - name: отчёт gitleaks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-results
+          path: results.sarif
+          if-no-files-found: ignore

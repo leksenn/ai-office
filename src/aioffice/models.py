@@ -29,6 +29,24 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def enum_column(python_enum: type[enum.Enum], constraint_name: str) -> Enum:
+    """Перечисление как VARCHAR + CHECK на допустимые значения.
+
+    `native_enum=False` — сознательный выбор (тип уровня СУБД меняется миграцией
+    тяжело), но сам по себе он оставляет колонку обычной строкой. SQLAlchemy 2.0
+    по умолчанию ставит `create_constraint=False`, поэтому до ревизии `0004` СУБД
+    не проверяла значения ВООБЩЕ: `INSERT ... status='ЧУШЬ'` проходил, и инвариант
+    держался только Python-энумом, то есть только тем кодом, который через ORM и
+    идёт. Для `deal.status` это не косметика: статус управляет складскими
+    движениями (`_on_cancelled`, `confirm_return_restock`), и мусор в нём ломает
+    восстановление остатков молча.
+
+    Имя ограничения задаётся явно: по умолчанию SQLAlchemy назвал бы его именем
+    типа (`dealstatus`), а на имя опираются и миграции, и диагностика.
+    """
+    return Enum(python_enum, native_enum=False, create_constraint=True, name=constraint_name)
+
+
 class Base(DeclarativeBase):
     pass
 
@@ -105,7 +123,7 @@ class Deal(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     business_id: Mapped[int] = mapped_column(ForeignKey("business.id"), index=True)
     status: Mapped[DealStatus] = mapped_column(
-        Enum(DealStatus, native_enum=False), default=DealStatus.created
+        enum_column(DealStatus, "ck_deal_status"), default=DealStatus.created
     )
     channel: Mapped[str] = mapped_column(String(20), default="manual")  # коннектор-источник
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -205,7 +223,7 @@ class Signal(Base):
     type: Mapped[str] = mapped_column(String(50))
     fact: Mapped[dict] = mapped_column(JSON)
     urgency: Mapped[SignalUrgency] = mapped_column(
-        Enum(SignalUrgency, native_enum=False), default=SignalUrgency.info
+        enum_column(SignalUrgency, "ck_signal_urgency"), default=SignalUrgency.info
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -253,7 +271,7 @@ class Question(Base):
     entity_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     priority: Mapped[int] = mapped_column(Integer, default=5)  # меньше = важнее
     status: Mapped[QuestionStatus] = mapped_column(
-        Enum(QuestionStatus, native_enum=False), default=QuestionStatus.pending
+        enum_column(QuestionStatus, "ck_question_status"), default=QuestionStatus.pending
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

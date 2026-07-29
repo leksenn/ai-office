@@ -25,6 +25,7 @@ from aioffice.models import (
     Question,
     QuestionStatus,
     Signal,
+    SignalUrgency,
     StockMovement,
 )
 from aioffice.roles import purchaser
@@ -161,9 +162,10 @@ def _schema_snapshot(engine: sa.Engine) -> dict:
                 )
                 for i in inspector.get_indexes(table)
             ),
-            # CHECK-ограничений в схеме сегодня нет (перечисления объявлены
-            # native_enum=False, а SQLAlchemy 2.0 по умолчанию их не создаёт —
-            # проверено), но снимок обязан их видеть: появятся молча — заметим.
+            # CHECK-ограничения несут значения перечислений (ревизия 0004, FR-4/7/8).
+            # Ветка не холостая: без неё исчезновение `ck_deal_status` из миграции
+            # прошло бы незамеченным, а в проде это молча выключенное восстановление
+            # остатка. Сравнивается и имя, и нормализованный текст предиката.
             "check": sorted(
                 (c["name"], " ".join(str(c["sqltext"]).split()))
                 for c in inspector.get_check_constraints(table)
@@ -990,3 +992,100 @@ def test_fr9_movement_cannot_point_at_foreign_product_or_deal_on_postgres(pg_eng
         )
         session.flush()
         session.commit()
+
+
+# ---------- Значения перечислений на уровне СУБД (FR-4, FR-7, FR-8) ----------
+
+
+@pytest.mark.parametrize(
+    ("table", "constraint", "columns", "values"),
+    [
+        (
+            "deal",
+            "ck_deal_status",
+            "business_id, status, channel, created_at, updated_at",
+            ":b, 'ЧУШЬ', 'manual', now(), now()",
+        ),
+        (
+            "signal",
+            "ck_signal_urgency",
+            "business_id, source_role, type, fact, urgency, created_at",
+            ":b, 'logist', 't', '{}', 'ЧУШЬ', now()",
+        ),
+        (
+            "question",
+            "ck_question_status",
+            "business_id, author_role, text, priority, status, created_at",
+            ":b, 'logist', 'В?', 5, 'ЧУШЬ', now()",
+        ),
+    ],
+)
+def test_fr4_enum_values_rejected_by_database_on_postgres(
+    pg_session, table, constraint, columns, values
+):
+    """Значение вне перечисления не записывается — проверяет СУБД, а не только Python.
+
+    До ревизии `0004` колонки были обычным VARCHAR: `native_enum=False` плюс
+    умолчание SQLAlchemy 2.0 `create_constraint=False` — ни одной проверки. Мусор
+    в `deal.status` при этом не безобиден: статус управляет складскими движениями
+    (`_on_cancelled`, `confirm_return_restock`), и неизвестное значение молча
+    отключает восстановление остатка — товар остаётся списанным, и сказать об этом
+    некому.
+
+    Запись идёт сырым SQL намеренно: через ORM такое значение не пройдёт дальше
+    Python-энума, а проверяем мы именно заслон уровня БД — то, что остаётся, когда
+    в таблицу пишет миграция, скрипт или чужой сервис.
+    """
+    business = _business(pg_session)
+    pg_session.flush()
+    with pytest.raises(sa.exc.IntegrityError) as exc_info:
+        pg_session.execute(
+            sa.text(f"INSERT INTO {table} ({columns}) VALUES ({values})"),
+            {"b": business.id},
+        )
+    # Сверяется ИМЯ ограничения, а не колонка: «status» — подстрока имени
+    # `ck_deal_status`, поэтому ассерт по колонке прошёл бы на любой чужой ошибке,
+    # где встретилось это слово. Имя же и есть проверяемый контракт: переименуют —
+    # заметим, потому что на имена опираются миграции и диагностика.
+    assert constraint in str(exc_info.value.orig)
+
+
+def test_fr4_enum_values_still_accept_every_declared_member_on_postgres(pg_session):
+    """Обратная сторона: КАЖДОЕ объявленное значение проходит.
+
+    Ограничение легко сделать «строже нужного», и тогда СУБД начнёт отвергать
+    законный переход — отказ куда заметнее пропуска, но чинить его в проде поздно.
+
+    Область теста ровно одна — схема из `Base.metadata.create_all`, на которой
+    стоит фикстура. Забытое значение в РЕВИЗИИ он не поймает и не должен:
+    это работа `test_fr18_alembic_upgrade_head_matches_create_all_schema`, где
+    сравниваются нормализованные тексты CHECK обеих схем (проверено мутацией —
+    выпавшее из `0004` значение роняет именно его). Здесь проверяется то, что
+    миграции не видно: что объявленный в коде член перечисления действительно
+    принимается колонкой.
+
+    `active` перебирается наравне с остальными — см. комментарий в цикле.
+    """
+    business = _business(pg_session)
+    pg_session.flush()
+    for status in DealStatus:
+        deal = Deal(business_id=business.id, channel="manual", status=status)
+        pg_session.add(deal)
+    for urgency in SignalUrgency:
+        pg_session.add(
+            Signal(
+                business_id=business.id,
+                source_role="logist",
+                type="t",
+                fact={},
+                urgency=urgency,
+            )
+        )
+    # `active` перебирается наравне с остальными: частичный индекс запрещает ВТОРОЙ
+    # активный вопрос, а не первый, и цикл вставляет ровно один. Пропустить его
+    # значило бы выбить из покрытия ровно то значение, ради которого живёт FR-8.
+    for q_status in QuestionStatus:
+        pg_session.add(
+            Question(business_id=business.id, author_role="logist", text="В?", status=q_status)
+        )
+    pg_session.flush()

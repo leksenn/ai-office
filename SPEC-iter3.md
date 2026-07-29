@@ -193,7 +193,10 @@
   `uq_deal_business_scoped_id` как мишени составных внешних ключей; сами составные
   ключи `(business_id, deal_id)` и `(business_id, product_id)` на `deal_line` и
   `stock_movement` вместо одиночных — строка одного арендатора не может сослаться
-  на объект другого (FR-9 в схеме, а не в дисциплине запросов).
+  на объект другого (FR-9 в схеме, а не в дисциплине запросов); CHECK на значения
+  всех трёх перечислений (`ck_deal_status`, `ck_signal_urgency`, `ck_question_status`,
+  ревизия `0004`) — `native_enum=False` сам по себе не проверяет ничего, а мусор в
+  `deal.status` молча отключает восстановление остатка (FR-4, FR-13).
 - `src/aioffice/services/questions.py` — `ask(..., entity=, entity_id=)` и
   `close_for(session, business_id, entity, entity_id)`: вопрос закрывается действием.
   Привязка — к предмету, а не к таблице: `deal` (подтверждение возврата),

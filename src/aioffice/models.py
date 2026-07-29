@@ -15,9 +15,12 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    ForeignKeyConstraint,
+    Index,
     Integer,
     String,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -51,10 +54,17 @@ class Product(Base):
 
     cost_price_minor is None => закупочная цена НЕИЗВЕСТНА (слепая зона), не ноль. FR-2.
     Остаток НЕ хранится полем — выводится из движений (stock.get_stock). FR-2.
+
+    `uq_product_business_scoped_id` не защищает от дублей — `id` и так первичный
+    ключ. Это мишень для составных внешних ключей дочерних таблиц: PostgreSQL
+    требует уникальности на referenced-колонках. Смысл — в них (см. DealLine).
     """
 
     __tablename__ = "product"
-    __table_args__ = (UniqueConstraint("business_id", "name", name="uq_product_business_name"),)
+    __table_args__ = (
+        UniqueConstraint("business_id", "name", name="uq_product_business_name"),
+        UniqueConstraint("business_id", "id", name="uq_product_business_scoped_id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     business_id: Mapped[int] = mapped_column(ForeignKey("business.id"), index=True)
@@ -87,7 +97,10 @@ ALLOWED_TRANSITIONS: dict[DealStatus, set[DealStatus]] = {
 
 
 class Deal(Base):
+    """Сделка. `uq_deal_business_scoped_id` — мишень для составных FK (см. Product)."""
+
     __tablename__ = "deal"
+    __table_args__ = (UniqueConstraint("business_id", "id", name="uq_deal_business_scoped_id"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     business_id: Mapped[int] = mapped_column(ForeignKey("business.id"), index=True)
@@ -102,12 +115,35 @@ class Deal(Base):
 
 
 class DealLine(Base):
+    """Строка сделки.
+
+    Внешние ключи составные — по паре (business_id, <ссылка>), а не по одному id.
+    Одиночный `FOREIGN KEY (product_id)` разрешает строку, где `business_id`
+    указывает на бизнес A, а `product_id` — на позицию бизнеса B: каждое поле
+    по отдельности валидно, вместе — утечка между арендаторами. Правило 5
+    («business_id в каждой таблице») тогда держится только дисциплиной запросов,
+    а любой недосмотр в новом коде проходит молча. Составной ключ делает такую
+    строку невозможной на уровне СУБД.
+    """
+
     __tablename__ = "deal_line"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["business_id", "deal_id"],
+            ["deal.business_id", "deal.id"],
+            name="fk_deal_line_deal_within_business",
+        ),
+        ForeignKeyConstraint(
+            ["business_id", "product_id"],
+            ["product.business_id", "product.id"],
+            name="fk_deal_line_product_within_business",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     business_id: Mapped[int] = mapped_column(ForeignKey("business.id"), index=True)
-    deal_id: Mapped[int] = mapped_column(ForeignKey("deal.id"), index=True)
-    product_id: Mapped[int] = mapped_column(ForeignKey("product.id"), index=True)
+    deal_id: Mapped[int] = mapped_column(Integer, index=True)
+    product_id: Mapped[int] = mapped_column(Integer, index=True)
     qty: Mapped[int] = mapped_column(Integer)
     unit_price_minor: Mapped[int] = mapped_column(Integer)
     currency: Mapped[str] = mapped_column(String(3))
@@ -121,19 +157,34 @@ class StockMovement(Base):
     параллельных транзакциях останавливается СУБД, а не удачей планировщика.
     Движения без сделки (initial/purchase/correction) под ограничение не попадают:
     deal_id там NULL, а NULL уникальности не мешает.
+
+    Внешние ключи составные — по паре с business_id (см. DealLine). Для движений
+    без сделки это ничего не ломает: при NULL в составном ключе (MATCH SIMPLE,
+    умолчание) проверка не выполняется, поэтому `deal_id IS NULL` по-прежнему
+    законен.
     """
 
     __tablename__ = "stock_movement"
     __table_args__ = (
         UniqueConstraint("deal_id", "product_id", "kind", name="uq_movement_deal_product_kind"),
+        ForeignKeyConstraint(
+            ["business_id", "product_id"],
+            ["product.business_id", "product.id"],
+            name="fk_movement_product_within_business",
+        ),
+        ForeignKeyConstraint(
+            ["business_id", "deal_id"],
+            ["deal.business_id", "deal.id"],
+            name="fk_movement_deal_within_business",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     business_id: Mapped[int] = mapped_column(ForeignKey("business.id"), index=True)
-    product_id: Mapped[int] = mapped_column(ForeignKey("product.id"), index=True)
+    product_id: Mapped[int] = mapped_column(Integer, index=True)
     qty_delta: Mapped[int] = mapped_column(Integer)
     kind: Mapped[str] = mapped_column(String(20))
-    deal_id: Mapped[int | None] = mapped_column(ForeignKey("deal.id"), nullable=True, index=True)
+    deal_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -175,9 +226,24 @@ class Question(Base):
     инвентаризация закрывала бы заодно и вопрос про цену. Вопрос, на который
     ответили действием, снимается по этой привязке; без неё он занимает
     единственный активный слот навсегда, и очередь встаёт.
+
+    «Один активный на бизнес» — инвариант, а не соглашение, поэтому его держит
+    частичный уникальный индекс, а не только код `activate_next`. Проверка
+    «активный уже есть?» с последующей записью в двух параллельных транзакциях
+    проходит у обеих: класс дефекта тот же, что был с остатками. `answered` и
+    `digested` под индекс не попадают — их у бизнеса сколько угодно.
     """
 
     __tablename__ = "question"
+    __table_args__ = (
+        Index(
+            "uq_question_one_active_per_business",
+            "business_id",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+            sqlite_where=text("status = 'active'"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     business_id: Mapped[int] = mapped_column(ForeignKey("business.id"), index=True)

@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import pytest
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 
-from aioffice.models import AuditLog, Business, DealStatus, QuestionStatus
+from aioffice.models import AuditLog, Business, DealStatus, Question, QuestionStatus
 from aioffice.services import deals, questions, signals, stock
 
 
@@ -155,3 +156,158 @@ def test_unknown_movement_kind_rejected(session, business):
     r = _deal(session, business)
     with pytest.raises(ValueError):
         stock.add_movement(session, business.id, r.product.id, 1, "teleport")
+
+
+def test_fr8_second_active_question_blocked_by_database(session, business):
+    """Инвариант «один активный на бизнес» держит СУБД, а не только код.
+
+    До 3.1 `activate_next` был единственным сторожем: read-then-write без
+    блокировки. Обойти его — не экзотика, а любая новая запись в обход очереди;
+    и тогда FR-8 нарушался молча. Частичный уникальный индекс делает второй
+    активный невозможным независимо от того, кто и как его пишет.
+    """
+    session.add(
+        Question(
+            business_id=business.id, author_role="logist", text="А?", status=QuestionStatus.active
+        )
+    )
+    session.flush()
+    session.add(
+        Question(
+            business_id=business.id, author_role="logist", text="Б?", status=QuestionStatus.active
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.flush()
+
+
+def test_fr8_active_questions_of_different_businesses_coexist(session, business):
+    """Индекс частичный и по бизнесу: у каждого арендатора свой активный слот (FR-9).
+
+    Уникальность на всю таблицу заперла бы очередь всех бизнесов сразу — это была
+    бы не защита инварианта, а его подмена.
+    """
+    other = Business(name="Второй", btype="goods", country="RU", currency="RUB", owner_name="Х")
+    session.add(other)
+    session.flush()
+    session.add(
+        Question(
+            business_id=business.id, author_role="logist", text="А?", status=QuestionStatus.active
+        )
+    )
+    session.add(
+        Question(
+            business_id=other.id, author_role="logist", text="Б?", status=QuestionStatus.active
+        )
+    )
+    session.flush()  # разные бизнесы — не конфликт
+    # ...а answered/digested не занимают слот вовсе: их сколько угодно.
+    for status in (QuestionStatus.answered, QuestionStatus.digested, QuestionStatus.answered):
+        session.add(
+            Question(business_id=business.id, author_role="logist", text="В?", status=status)
+        )
+    session.flush()
+
+
+def test_fr8_foreign_integrity_violation_not_taken_for_second_active_question(session, business):
+    """Ветку «активный уже есть» открывает конкретный индекс, а не класс исключения.
+
+    Широкий `except IntegrityError` выдавал бы за «активный уже есть» и обрыв FK,
+    и любое будущее ограничение — врал бы о причине и прятал настоящую поломку.
+    Проверяются обе формы драйверов (имя из `diag` psycopg / колонка SQLite)
+    и обе стороны ответа.
+    """
+    session.add(
+        Question(
+            business_id=business.id, author_role="logist", text="А?", status=QuestionStatus.active
+        )
+    )
+    session.flush()
+    own = _integrity_error(
+        session,
+        Question(
+            business_id=business.id, author_role="logist", text="Б?", status=QuestionStatus.active
+        ),
+    )
+    assert questions._is_second_active_question(own)
+
+    # Чужое нарушение — по той же таблице И по той же колонке, что у индекса:
+    # самый близкий к своему случай, который классификатор обязан отвергнуть.
+    # Совпадения подстроки «question.business_id» тут мало, нужен вид нарушения.
+    foreign = _integrity_error(
+        session,
+        Question(business_id=None, author_role="logist", text="В?"),  # type: ignore[arg-type]
+    )
+    assert "question.business_id" in str(foreign.orig)  # колонка та же...
+    assert not questions._is_second_active_question(foreign)  # ...а нарушение чужое
+
+    # Форма psycopg: имя ограничения лежит в диагностике.
+    assert questions._is_second_active_question(
+        _wrap(_PgError(questions.ACTIVE_QUESTION_CONSTRAINT))
+    )
+    assert not questions._is_second_active_question(_wrap(_PgError("uq_product_business_name")))
+    assert not questions._is_second_active_question(
+        _wrap(Exception("FOREIGN KEY constraint failed"))
+    )
+    # Составное ограничение, начинающееся с той же колонки: список колонок сверяется
+    # целиком, иначе вхождение подстроки выдало бы чужое нарушение за наше.
+    assert not questions._is_second_active_question(
+        _wrap(Exception("UNIQUE constraint failed: question.business_id, question.entity"))
+    )
+
+
+class _Diag:
+    def __init__(self, constraint_name: str) -> None:
+        self.constraint_name = constraint_name
+
+
+class _PgError(Exception):
+    """Форма psycopg: имя ограничения лежит в диагностике."""
+
+    def __init__(self, constraint_name: str) -> None:
+        super().__init__(f'duplicate key value violates unique constraint "{constraint_name}"')
+        self.diag = _Diag(constraint_name)
+
+
+def _wrap(orig: Exception) -> IntegrityError:
+    return IntegrityError("INSERT INTO question ...", {}, orig)
+
+
+def _integrity_error(session, obj) -> IntegrityError:
+    """Настоящее нарушение от СУБД: подделка диагностики ничего бы не доказала."""
+    with pytest.raises(IntegrityError) as exc_info, session.begin_nested():
+        session.add(obj)
+        session.flush()
+    return exc_info.value
+
+
+def test_fr8_activate_next_rejects_unknown_business(session):
+    """Очередь несуществующего бизнеса — ValueError, а не тихое «активировать нечего».
+
+    Раньше возвращался `None`, неотличимый от «очередь пуста». Теперь очередь
+    берётся под блокировку, и «заблокировал ничего» означало бы «пишу без
+    блокировки» — та же логика, что в `stock.lock_product` (правило 5).
+    """
+    with pytest.raises(ValueError, match="не найден"):
+        questions.activate_next(session, 10_000)
+
+
+def test_fr8_foreign_integrity_violation_passes_through_activate_next(session, business):
+    """Чужое нарушение целостности уходит наружу как есть, а не как «активный уже есть».
+
+    Проверка идёт через сам `activate_next`, а не только через классификатор:
+    спутай чужое нарушение с нашим — и вызывающий получит доменную ошибку вместо
+    настоящей поломки, а причина потеряется навсегда.
+
+    Автофлаш здесь выключен намеренно. С ним сломанную строку вымывает первый же
+    `SELECT` внутри `lock_queue` — исключение прилетает ДО `try`, и тест зеленел бы
+    даже с широким `except IntegrityError`, то есть проверял бы не ту ветку.
+    Выключенный автофлаш доводит нарушение ровно до `session.flush()` в `try`.
+    """
+    questions.ask(session, business.id, "logist", "Вопрос?", priority=3)
+    with session.no_autoflush:
+        # Посторонняя сломанная строка: её подхватит флаш внутри activate_next.
+        session.add(Question(business_id=None, author_role="logist", text="Битый"))  # type: ignore[arg-type]
+        with pytest.raises(IntegrityError) as exc_info:  # не QuestionAlreadyActiveError
+            questions.activate_next(session, business.id)
+    assert not isinstance(exc_info.value, questions.QuestionAlreadyActiveError)

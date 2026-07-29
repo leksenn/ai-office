@@ -28,9 +28,12 @@ from aioffice.models import (
     StockMovement,
 )
 from aioffice.roles import purchaser
-from aioffice.services import deals
+from aioffice.services import deals, questions
 
 ROOT = Path(__file__).resolve().parent.parent
+
+#: Локальное сокращение: статус фигурирует в каждом ассерте про очередь.
+Q_ACTIVE = QuestionStatus.active
 
 _REQUIRE_PG = os.environ.get("AIOFFICE_REQUIRE_PG") == "1"
 
@@ -113,7 +116,18 @@ def _business(session: Session, name: str = "Бизнес") -> Business:
 
 
 def _schema_snapshot(engine: sa.Engine) -> dict:
-    """Отражённая схема: колонки/типы/nullable, PK, UQ, FK, индексы."""
+    """Отражённая схема: колонки/типы/nullable, PK, UQ, FK, индексы.
+
+    В снимок входят ИМЕНА ограничений и предикат частичного индекса, а не только
+    колонки. Без имени переименование ограничения в миграции проходит незамеченным —
+    а классификаторы нарушений (`questions._is_second_active_question`,
+    `deals._is_duplicate_product_name`) завязаны именно на имя: доменная ошибка
+    молча выродилась бы в сырой `IntegrityError`. Без предиката полный уникальный
+    индекс по `business_id` неотличим от частичного `WHERE status = 'active'` —
+    то есть неотличим ровно тот случай, ради которого индекс и заводился:
+    с полным у бизнеса стал бы невозможен второй вопрос вообще, и очередь FR-8
+    встала бы навсегда.
+    """
     inspector = sa.inspect(engine)
     snapshot: dict = {}
     for table in inspector.get_table_names():
@@ -126,10 +140,12 @@ def _schema_snapshot(engine: sa.Engine) -> dict:
             },
             "pk": tuple(inspector.get_pk_constraint(table)["constrained_columns"]),
             "uq": sorted(
-                tuple(sorted(u["column_names"])) for u in inspector.get_unique_constraints(table)
+                (u["name"], tuple(sorted(u["column_names"])))
+                for u in inspector.get_unique_constraints(table)
             ),
             "fk": sorted(
                 (
+                    fk["name"],
                     tuple(fk["constrained_columns"]),
                     fk["referred_table"],
                     tuple(fk["referred_columns"]),
@@ -137,10 +153,38 @@ def _schema_snapshot(engine: sa.Engine) -> dict:
                 for fk in inspector.get_foreign_keys(table)
             ),
             "ix": sorted(
-                (tuple(i["column_names"]), bool(i["unique"])) for i in inspector.get_indexes(table)
+                (
+                    i["name"],
+                    tuple(i["column_names"]),
+                    bool(i["unique"]),
+                    _index_predicate(i),
+                )
+                for i in inspector.get_indexes(table)
+            ),
+            # CHECK-ограничений в схеме сегодня нет (перечисления объявлены
+            # native_enum=False, а SQLAlchemy 2.0 по умолчанию их не создаёт —
+            # проверено), но снимок обязан их видеть: появятся молча — заметим.
+            "check": sorted(
+                (c["name"], " ".join(str(c["sqltext"]).split()))
+                for c in inspector.get_check_constraints(table)
             ),
         }
     return snapshot
+
+
+def _index_predicate(index: dict) -> str | None:
+    """`WHERE`-предикат частичного индекса — как его вернул PostgreSQL.
+
+    Нормализовать нечего: сравниваются два ОТРАЖЁННЫХ снимка (мигрированная схема
+    против `create_all`), и оба приходят уже в нормализации самой СУБД
+    (`((status)::text = 'active'::text)`). Приводить к нижнему регистру нельзя —
+    вместе с ключевыми словами это гасит регистр строкового литерала, и предикат
+    `status = 'Active'` в миграции становится неотличим от `'active'` в моделях.
+    Такой индекс не совпал бы в проде ни с одной строкой, и заслон FR-8 уровня
+    СУБД молча отсутствовал бы именно там, где он нужен.
+    """
+    where = (index.get("dialect_options") or {}).get("postgresql_where")
+    return None if where is None else " ".join(str(where).split())
 
 
 def test_fr18_alembic_upgrade_head_matches_create_all_schema(pg_url):
@@ -193,19 +237,30 @@ def test_fr18_unique_product_name_per_business_on_postgres(pg_session):
 
 
 def test_fr18_currency_not_null_on_postgres(pg_session):
+    """Валюта обязательна рядом с суммой (правило 3).
+
+    Сделка и позиция здесь настоящие и свои: со ссылками-пустышками строка нарушала
+    бы заодно составные внешние ключи, и тест остался бы зелёным, даже стань
+    `currency` nullable. Проверять надо одно нарушение за раз.
+    """
     business = _business(pg_session)
+    product = Product(business_id=business.id, name="Кеды")
+    deal = Deal(business_id=business.id, channel="manual")
+    pg_session.add_all([product, deal])
+    pg_session.flush()
     pg_session.add(
         DealLine(
             business_id=business.id,
-            deal_id=1,
-            product_id=1,
+            deal_id=deal.id,
+            product_id=product.id,
             qty=1,
             unit_price_minor=100,
             currency=None,  # type: ignore[arg-type]
         )
     )
-    with pytest.raises(sa.exc.IntegrityError):
+    with pytest.raises(sa.exc.IntegrityError) as exc_info:
         pg_session.flush()
+    assert "currency" in str(exc_info.value.orig)  # упало именно на валюте
 
 
 def test_fr13_double_restock_blocked_across_transactions_on_postgres(pg_engine):
@@ -674,3 +729,264 @@ def test_fr9_business_isolation_on_postgres(pg_session):
     pg_session.add(Product(business_id=a.id, name="Кеды"))
     pg_session.add(Product(business_id=b.id, name="Кеды"))
     pg_session.flush()  # одинаковые имена у разных бизнесов — разные позиции
+
+
+# ---------- AIO-03: один активный вопрос под конкуренцией (FR-8) ----------
+
+
+def test_fr8_activate_next_takes_queue_lock_on_postgres(pg_engine):
+    """Очередь вопросов сериализуется на строке бизнеса — заслон, а не побочный эффект.
+
+    Пробуем то, что отличает протокол от чужих блокировок: `FOR NO KEY UPDATE`
+    совместим с `FOR KEY SHARE` (его берёт вставка/обновление `question` из-за
+    внешнего ключа на бизнес), но конфликтует с `FOR UPDATE`. Ждёт — значит
+    `activate_next` взял строку бизнеса эксклюзивно сам.
+
+    Сценарная проверка «второй вызов ждёт» здесь была бы вакуумной: обе транзакции
+    выбирают одного и того же кандидата, и вторую придержала бы блокировка строки
+    `question` от UPDATE первой — то есть тест зеленел бы и без `lock_queue`.
+    А дефект ровно в другом: две транзакции выбирают РАЗНЫХ кандидатов.
+    """
+    with Session(pg_engine) as setup:
+        business = _business(setup)
+        setup.flush()
+        questions.ask(setup, business.id, "logist", "Вопрос А?", priority=3)
+        questions.ask(setup, business.id, "logist", "Вопрос Б?", priority=5)
+        setup.commit()
+        business_id = business.id
+
+    with Session(pg_engine) as writer, Session(pg_engine) as probe:
+        assert questions.activate_next(writer, business_id) is not None
+
+        probe.execute(sa.text("SET LOCAL lock_timeout = '250ms'"))
+        with pytest.raises(sa.exc.OperationalError):
+            probe.execute(
+                sa.text("SELECT id FROM business WHERE id = :id FOR NO KEY UPDATE"),
+                {"id": business_id},
+            )
+        probe.rollback()
+        writer.commit()
+
+
+def test_fr8_queue_lock_does_not_freeze_the_whole_tenant_on_postgres(pg_engine):
+    """Блокировка очереди запирает очередь, а не весь бизнес.
+
+    Обратная сторона предыдущего теста, и без неё он опасен: заслон легко сделать
+    «сильнее», взяв `FOR UPDATE`, — и тогда, пока открыт `activate_next`, у
+    арендатора встаёт ЛЮБАЯ запись. PostgreSQL при вставке строки с внешним ключом
+    на бизнес берёт на его строке `FOR KEY SHARE`, а тот конфликтует именно с
+    `FOR UPDATE` (проверено на живой БД). Продажа, приход, сигнал, аудит — всё ждёт
+    очередь вопросов, и это ещё до дедлока, который тут же становится достижим:
+    писатель берёт бизнес последним, неявно, а `activate_next` — первым.
+
+    Поэтому режим `FOR NO KEY UPDATE`: с собой он конфликтует (взаимное исключение
+    есть), с `FOR KEY SHARE` — нет. Тест фиксирует вторую половину: чужая запись
+    по тому же бизнесу проходит, не дожидаясь конца обхода очереди.
+    """
+    with Session(pg_engine) as setup:
+        business = _business(setup)
+        setup.flush()
+        questions.ask(setup, business.id, "logist", "Вопрос?", priority=3)
+        setup.commit()
+        business_id = business.id
+
+    with Session(pg_engine) as holder, Session(pg_engine) as writer:
+        assert questions.activate_next(holder, business_id) is not None  # очередь под замком
+
+        # Обычная работа того же бизнеса не ждёт: таймаут сработал бы, будь тут FOR UPDATE.
+        writer.execute(sa.text("SET LOCAL lock_timeout = '250ms'"))
+        result = deals.create_deal_with_product(
+            writer,
+            writer.get(Business, business_id),
+            product_name="Кеды",
+            qty=1,
+            unit_price_minor=500_000,
+            initial_stock=5,
+        )
+        assert result.stock_after == 4
+        writer.commit()
+        holder.commit()
+
+
+def test_fr8_sanctioned_lock_order_does_not_deadlock_on_postgres(pg_engine):
+    """Порядок «бизнес → сделка → позиция» проходит под конкуренцией без дедлока.
+
+    Слабый режим очереди снимает пересечение только с НЕЯВНЫМИ FK-локами. С явными
+    (`stock.lock_product`) пересечение остаётся, поэтому порядок несущий: обратный
+    («сделка, потом очередь» против «очередь, потом сделка») даёт настоящий
+    `deadlock detected` — проверено вручную при разборе ревью.
+
+    Тест закрепляет санкционированную сторону: две транзакции, обе берут очередь
+    ПЕРВОЙ, обе доходят до конца. Не доказательство отсутствия дедлоков вообще —
+    доказательство того, что предписанный порядок работает и его не сломали.
+    """
+    with Session(pg_engine) as setup:
+        business = _business(setup)
+        setup.flush()
+        questions.ask(setup, business.id, "logist", "Вопрос?", priority=3)
+        setup.commit()
+        business_id = business.id
+
+    def queue_then_deal(session: Session) -> None:
+        questions.activate_next(session, business_id)  # 1. очередь
+        deals.create_deal_with_product(  # 2. сделка и позиция
+            session,
+            session.get(Business, business_id),
+            product_name="Кеды",
+            qty=1,
+            unit_price_minor=500_000,
+            initial_stock=5,
+        )
+
+    with Session(pg_engine) as first, Session(pg_engine) as second:
+        queue_then_deal(first)
+        first.commit()  # вторая ждала бы здесь, а не встала лицом к лицу
+        queue_then_deal(second)
+        second.commit()
+
+    with Session(pg_engine) as check:
+        assert (
+            len(check.scalars(sa.select(Deal.id).where(Deal.business_id == business_id)).all()) == 2
+        )
+
+
+def test_fr8_concurrent_activate_next_leaves_exactly_one_active_on_postgres(pg_engine):
+    """Две транзакции активируют очередь одного бизнеса: активным остаётся ровно один.
+
+    Гонка воспроизводится без потоков и таймингов: опоздавшая берёт снимок до
+    чужого коммита, поэтому её прикладная проверка «активных нет» проходит честно —
+    ровно как в настоящей гонке под READ COMMITTED, где два вызова читают пустоту
+    и выбирают РАЗНЫХ кандидатов. Кандидаты здесь тоже разные: победитель
+    активирует вопрос, которого в снимке опоздавшей ещё нет, а та берёт свой.
+
+    Дальше её ловит частичный уникальный индекс, и наружу обязана уйти
+    `QuestionAlreadyActiveError`, а не сырой `IntegrityError` драйвера: FR-8
+    заявляет «один активный вопрос», а не «падает как получится».
+    """
+    with Session(pg_engine) as setup:
+        business = _business(setup)
+        setup.flush()
+        questions.ask(setup, business.id, "logist", "Старый вопрос?", priority=5)
+        setup.commit()
+        business_id = business.id
+
+    snapshot_engine = pg_engine.execution_options(isolation_level="REPEATABLE READ")
+    with Session(snapshot_engine) as loser, Session(pg_engine) as winner:
+        loser.get(Business, business_id)  # снимок взят до чужого коммита
+        # Победитель добавляет более приоритетный вопрос и активирует его.
+        questions.ask(winner, business_id, "logist", "Срочный вопрос?", priority=1)
+        assert questions.activate_next(winner, business_id).priority == 1
+        winner.commit()
+
+        # Опоздавшая под снимком видит только старый вопрос и активных не видит.
+        with pytest.raises(questions.QuestionAlreadyActiveError):
+            questions.activate_next(loser, business_id)
+        loser.rollback()
+
+    with Session(pg_engine) as check:
+        active = check.scalars(
+            sa.select(Question).where(
+                Question.business_id == business_id,
+                Question.status == QuestionStatus.active,
+            )
+        ).all()
+        assert len(active) == 1  # ровно один активный, а не два
+        assert active[0].text == "Срочный вопрос?"
+
+
+def test_fr8_one_active_question_per_business_on_postgres(pg_session):
+    """Частичный уникальный индекс на реальном PostgreSQL: SQLite тут не судья."""
+    business = _business(pg_session)
+    other = _business(pg_session, "Второй")
+    pg_session.add(
+        Question(business_id=business.id, author_role="logist", text="А?", status=Q_ACTIVE)
+    )
+    pg_session.add(Question(business_id=other.id, author_role="logist", text="Б?", status=Q_ACTIVE))
+    pg_session.flush()  # разные бизнесы — не конфликт
+    pg_session.add(
+        Question(business_id=business.id, author_role="logist", text="В?", status=Q_ACTIVE)
+    )
+    with pytest.raises(sa.exc.IntegrityError):
+        pg_session.flush()
+
+
+# ---------- AIO-02: tenant-согласованность на уровне СУБД (FR-9) ----------
+
+
+def test_fr9_deal_line_cannot_point_at_foreign_product_on_postgres(pg_session):
+    """Строка сделки бизнеса A с позицией бизнеса B не создаётся — СУБД не даёт.
+
+    Одиночный `FOREIGN KEY (product_id)` такую строку пропускает: каждое поле по
+    отдельности валидно. Правило 5 тогда держится только дисциплиной запросов,
+    а недосмотр в новом коде проходит молча — и это утечка между арендаторами,
+    а не косметика.
+    """
+    a = _business(pg_session, "A")
+    b = _business(pg_session, "B")
+    product_of_b = Product(business_id=b.id, name="Кеды")
+    deal_of_a = Deal(business_id=a.id, channel="manual")
+    pg_session.add_all([product_of_b, deal_of_a])
+    pg_session.flush()
+
+    pg_session.add(
+        DealLine(
+            business_id=a.id,
+            deal_id=deal_of_a.id,
+            product_id=product_of_b.id,  # позиция чужого бизнеса
+            qty=1,
+            unit_price_minor=100,
+            currency="RUB",
+        )
+    )
+    with pytest.raises(sa.exc.IntegrityError):
+        pg_session.flush()
+
+
+def test_fr9_movement_cannot_point_at_foreign_product_or_deal_on_postgres(pg_engine):
+    """То же для движений остатка — и по позиции, и по сделке.
+
+    Отдельно проверяется, что движение без сделки по-прежнему законно: составной
+    ключ при NULL не выполняется (MATCH SIMPLE), иначе фикс сломал бы `initial`,
+    `purchase` и `correction` — то есть весь приход и всю инвентаризацию.
+    """
+    with Session(pg_engine) as setup:
+        a = _business(setup, "A")
+        b = _business(setup, "B")
+        product_of_a = Product(business_id=a.id, name="Кеды")
+        product_of_b = Product(business_id=b.id, name="Кеды")
+        deal_of_b = Deal(business_id=b.id, channel="manual")
+        setup.add_all([product_of_a, product_of_b, deal_of_b])
+        setup.commit()
+        a_id, product_a_id, product_b_id, deal_b_id = (
+            a.id,
+            product_of_a.id,
+            product_of_b.id,
+            deal_of_b.id,
+        )
+
+    with Session(pg_engine) as session:  # чужая позиция
+        session.add(
+            StockMovement(business_id=a_id, product_id=product_b_id, qty_delta=1, kind="initial")
+        )
+        with pytest.raises(sa.exc.IntegrityError):
+            session.flush()
+
+    with Session(pg_engine) as session:  # своя позиция, чужая сделка
+        session.add(
+            StockMovement(
+                business_id=a_id,
+                product_id=product_a_id,
+                qty_delta=-1,
+                kind="sale",
+                deal_id=deal_b_id,
+            )
+        )
+        with pytest.raises(sa.exc.IntegrityError):
+            session.flush()
+
+    with Session(pg_engine) as session:  # движение без сделки остаётся законным
+        session.add(
+            StockMovement(business_id=a_id, product_id=product_a_id, qty_delta=5, kind="purchase")
+        )
+        session.flush()
+        session.commit()

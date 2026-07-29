@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
-from aioffice.models import Product, Signal, SignalUrgency
+from aioffice.models import Product, Signal, SignalUrgency, StockMovement
 from aioffice.services import deals, stock
 
 
@@ -137,3 +138,84 @@ def test_invalid_inputs_rejected(session, business, kwargs):
     """Граничные случаи входа: нули и отрицательные значения."""
     with pytest.raises(ValueError):
         deals.create_deal_with_product(session, business, product_name="X", **kwargs)
+
+
+def test_fr1_foreign_integrity_violation_not_taken_for_duplicate_product(session, business):
+    """Ветку «товар уже создан» открывает конкретный констрейнт, а не класс исключения.
+
+    Ветка проглатывает `IntegrityError` и молча перечитывает строку. Попади под неё
+    чужое нарушение — например `uq_movement_deal_product_kind`, заслон от двойного
+    восстановления остатка (FR-13), — настоящий дефект подменился бы пустым
+    перечитыванием.
+
+    Классификатор проверяется на обеих формах и в обе стороны: драйверы сообщают о
+    нарушении по-разному (PostgreSQL — именем ограничения в диагностике, SQLite —
+    только колонками), и «своё» обязано опознаваться, а «чужое» — нет.
+    Проверка идёт по самому классификатору, а не через `_get_or_create_product`:
+    точка сохранения там содержит ровно одну вставку — `Product`, — поэтому чужое
+    нарушение внутрь неё прикладным путём не попадает. Заслон стоит на будущее,
+    когда под точку сохранения зайдёт что-то ещё, и проверяется на своём уровне.
+    """
+    r = deals.create_deal_with_product(
+        session,
+        business,
+        product_name="Кеды",
+        qty=1,
+        unit_price_minor=500_000,
+        initial_stock=5,
+    )
+
+    # Форма SQLite: настоящие нарушения от СУБД, а не подделка диагностики.
+    own = _integrity_error(
+        session,
+        Product(business_id=business.id, name="Кеды"),  # дубль имени позиции
+    )
+    assert deals._is_duplicate_product_name(own)
+
+    foreign = _integrity_error(
+        session,
+        StockMovement(
+            business_id=business.id,
+            product_id=r.product.id,
+            qty_delta=1,
+            kind="sale",  # sale по этой сделке уже есть
+            deal_id=r.deal.id,
+        ),
+    )
+    assert not deals._is_duplicate_product_name(foreign)
+
+    # Форма psycopg: имя ограничения лежит в диагностике. Настоящую взять неоткуда —
+    # SQLite её не выдаёт, — поэтому здесь именно форма, и проверяются обе стороны.
+    assert deals._is_duplicate_product_name(_wrap(_PgError(deals.PRODUCT_NAME_CONSTRAINT)))
+    assert not deals._is_duplicate_product_name(_wrap(_PgError("uq_movement_deal_product_kind")))
+    assert not deals._is_duplicate_product_name(_wrap(Exception("FOREIGN KEY constraint failed")))
+    # Нарушение по той же таблице, но не по паре колонок: связка колонок — «и», а не
+    # «или». Без этого случая `all` можно заменить на `any`, и тесты не заметят.
+    assert not deals._is_duplicate_product_name(
+        _wrap(Exception("NOT NULL constraint failed: product.name"))
+    )
+
+
+class _Diag:
+    def __init__(self, constraint_name: str) -> None:
+        self.constraint_name = constraint_name
+
+
+class _PgError(Exception):
+    """Форма psycopg: имя ограничения лежит в диагностике."""
+
+    def __init__(self, constraint_name: str) -> None:
+        super().__init__(f'duplicate key value violates unique constraint "{constraint_name}"')
+        self.diag = _Diag(constraint_name)
+
+
+def _wrap(orig: Exception) -> IntegrityError:
+    return IntegrityError("INSERT INTO product ...", {}, orig)
+
+
+def _integrity_error(session, obj) -> IntegrityError:
+    """Настоящее нарушение от СУБД: подделка диагностики ничего бы не доказала."""
+    with pytest.raises(IntegrityError) as exc_info, session.begin_nested():
+        session.add(obj)
+        session.flush()
+    return exc_info.value

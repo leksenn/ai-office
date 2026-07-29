@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from aioffice.models import (
@@ -38,6 +39,111 @@ class DealResult:
     critical: list[str] = field(default_factory=list)
 
 
+#: Уникальность имени позиции внутри бизнеса (models.Product). Единственное
+#: нарушение целостности, за которым для логиста стоит «товар уже создан».
+PRODUCT_NAME_CONSTRAINT = "uq_product_business_name"
+#: Колонки того же ограничения: SQLite имени не сообщает, только их.
+PRODUCT_NAME_CONSTRAINT_COLUMNS = ("business_id", "name")
+
+
+def _locked_product(session: Session, business_id: int, name: str) -> Product | None:
+    """Позиция бизнеса под блокировкой строки — точка сериализации её счётчика.
+
+    Блокировка берётся сразу при чтении: ниже по коду остаток читается и списывается,
+    а между чтением и записью не должна протиснуться вторая продажа той же позиции
+    (см. `stock.lock_product`).
+    """
+    return session.scalars(
+        select(Product)
+        .where(Product.business_id == business_id, Product.name == name)
+        .with_for_update()
+    ).first()
+
+
+def _is_duplicate_product_name(exc: IntegrityError) -> bool:
+    """Это именно дубль имени позиции, а не любое нарушение целостности.
+
+    Ловить «любой IntegrityError» нельзя: под ту же ветку попало бы, например,
+    `uq_movement_deal_product_kind` — заслон от двойного восстановления остатка
+    (FR-13), — и настоящий дефект подменился бы пустым перечитыванием.
+
+    PostgreSQL называет ограничение в диагностике драйвера, SQLite — только колонки,
+    поэтому спрашиваем сначала имя, потом колонки (симметрично
+    `purchaser._is_double_restock`).
+    """
+    orig = exc.orig
+    name = getattr(getattr(orig, "diag", None), "constraint_name", None)
+    if name:
+        return bool(name == PRODUCT_NAME_CONSTRAINT)
+    text = str(orig)
+    if PRODUCT_NAME_CONSTRAINT in text:
+        return True
+    return all(f"product.{column}" in text for column in PRODUCT_NAME_CONSTRAINT_COLUMNS)
+
+
+def _get_or_create_product(
+    session: Session,
+    business: Business,
+    *,
+    product_name: str,
+    unit_price_minor: int,
+    cost_price_minor: int | None,
+) -> Product:
+    """Товар рождается внутри сделки (FR-1), по одному на бизнес (FR-9).
+
+    Чужая незафиксированная вставка в `SELECT` не видна, поэтому две первые сделки
+    с одинаковым названием обе решат, что позиции нет, и обе пойдут вставлять.
+    Опоздавшую останавливает уникальный индекс — но «товар уже создан» это штатный
+    исход get-or-create, а не отказ: наружу такое ушло бы 500-й из слоя входа
+    (`api.py` переводит в 422 только `ValueError`) на ровном месте.
+
+    Поэтому вставка идёт под точкой сохранения: нарушение отменяет её одну, и
+    победитель перечитывается под `FOR UPDATE` — так же, как если бы он нашёлся
+    сразу. Всё, что накопил вызывающий, дописывается ДО точки сохранения: откат
+    к ней обязан отменить нашу вставку и только её.
+
+    Предусловие — READ COMMITTED (умолчание PostgreSQL и режим всего кода, кроме
+    одного помеченного pg-теста; см. `stock.lock_product`): перечитывание после
+    нарушения обязано увидеть чужую зафиксированную строку. Под снимком
+    (REPEATABLE READ) она осталась бы невидимой, перечитывание вернуло бы `None`
+    и наружу ушёл бы сырой `IntegrityError` — восстановление молча перестало бы
+    работать. Уровень изоляции здесь не косметика, а условие корректности.
+
+    Точка сохранения намеренно содержит ровно одну вставку — `Product`. Поэтому
+    чужое нарушение целостности прикладным путём внутрь неё не попадает, но
+    опознаётся оно всё равно по имени констрейнта: заслон должен пережить день,
+    когда под точку сохранения зайдёт что-то ещё.
+    """
+    product = _locked_product(session, business.id, product_name)
+    if product is None:
+        session.flush()
+        try:
+            with session.begin_nested():
+                product = Product(
+                    business_id=business.id,
+                    name=product_name,
+                    sale_price_minor=unit_price_minor,
+                    cost_price_minor=cost_price_minor,
+                )
+                session.add(product)
+                session.flush()
+            return product
+        except IntegrityError as exc:
+            if not _is_duplicate_product_name(exc):
+                raise
+            product = _locked_product(session, business.id, product_name)
+            if product is None:
+                # Раз нарушение случилось, победитель уже зафиксирован — иначе мы
+                # ждали бы на индексе, а не падали (см. предусловие в докстринге).
+                # Пусто здесь означает не гонку, а что-то другое: молчать нельзя.
+                raise
+    if cost_price_minor is not None and product.cost_price_minor is None:
+        product.cost_price_minor = cost_price_minor  # слепая зона закрыта задним числом
+        # Вопрос «почём закупаешь?» получил ответ действием — снимаем его с очереди.
+        questions.close_for(session, business.id, "product_cost", product.id)
+    return product
+
+
 def create_deal_with_product(
     session: Session,
     business: Business,
@@ -64,28 +170,15 @@ def create_deal_with_product(
             f"Валюта сделки {currency} != валюты бизнеса {business.currency} (MVP)"
         )
 
-    # Товар: get-or-create в рамках бизнеса (FR-1, FR-9). Найденная строка берётся
-    # под блокировку сразу: ниже по коду остаток читается и списывается, а между
-    # чтением и записью не должна протиснуться вторая продажа той же позиции
-    # (см. stock.lock_product). Только что созданную строку держит сам INSERT.
-    product = session.scalars(
-        select(Product)
-        .where(Product.business_id == business.id, Product.name == product_name)
-        .with_for_update()
-    ).first()
-    if product is None:
-        product = Product(
-            business_id=business.id,
-            name=product_name,
-            sale_price_minor=unit_price_minor,
-            cost_price_minor=cost_price_minor,
-        )
-        session.add(product)
-        session.flush()
-    elif cost_price_minor is not None and product.cost_price_minor is None:
-        product.cost_price_minor = cost_price_minor  # слепая зона закрыта задним числом
-        # Вопрос «почём закупаешь?» получил ответ действием — снимаем его с очереди.
-        questions.close_for(session, business.id, "product_cost", product.id)
+    # Товар: get-or-create в рамках бизнеса (FR-1, FR-9). Только что созданную строку
+    # держит сам INSERT, найденную — блокировка внутри `_locked_product`.
+    product = _get_or_create_product(
+        session,
+        business,
+        product_name=product_name,
+        unit_price_minor=unit_price_minor,
+        cost_price_minor=cost_price_minor,
+    )
 
     # Начальный остаток — только если остаток ещё неизвестен (FR-2).
     if initial_stock is not None:

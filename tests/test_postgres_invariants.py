@@ -22,6 +22,8 @@ from aioffice.models import (
     DealLine,
     DealStatus,
     Product,
+    Question,
+    QuestionStatus,
     Signal,
     StockMovement,
 )
@@ -511,6 +513,159 @@ def test_fr15_cancel_and_sale_do_not_produce_phantom_stockout_on_postgres(pg_eng
             )
             == 4
         )
+
+
+def test_fr1_concurrent_first_deals_share_one_product_on_postgres(pg_engine, monkeypatch):
+    """Две первые сделки с одинаковым названием: обе проходят, позиция одна.
+
+    Гонка get-or-create: чужая незафиксированная вставка в `SELECT` не видна, поэтому
+    обе транзакции решают, что позиции нет, и обе идут вставлять. Опоздавшую
+    останавливает `uq_product_business_name` — но «товар уже создан» это тот самый
+    результат, которого она добивалась, а не отказ. Сырой `IntegrityError` наружу
+    означал бы 500 из слоя входа (`api.py` переводит в 422 только `ValueError`)
+    вместо созданной сделки.
+
+    Гонка воспроизводится без потоков и таймингов: победитель вставляет строку и
+    НЕ коммитит (его строка невидима, `SELECT ... FOR UPDATE` опоздавшей проходит
+    мимо неё, не ожидая), а коммитится ровно между чтением опоздавшей и её вставкой —
+    в `before_flush` её же сессии. Дальше всё настоящее: индекс, точка сохранения,
+    перечитывание под `FOR UPDATE`. Проверено снятием фикса — без него `IntegrityError`.
+
+    Ассерты на исход (одна позиция, две сделки) сошлись бы и без гонки — например,
+    если однажды флаш случится раньше и опоздавшая найдёт позицию с первого раза.
+    Поэтому прохождение ветки дубля проверяется явно, счётчиком на классификаторе:
+    иначе тест позеленел бы, перестав проверять то, ради чего написан.
+
+    Опоздавшая приходит с закупочной ценой — путь гонки обязан дозаполнить слепую
+    зону (FR-2) на чужой строке и снять с очереди вопрос «почём закупаешь?» (FR-8)
+    ровно так же, как это делает путь «нашлось сразу».
+    """
+    classified: list[bool] = []
+    original = deals._is_duplicate_product_name
+    monkeypatch.setattr(
+        deals,
+        "_is_duplicate_product_name",
+        lambda exc: classified.append(original(exc)) or classified[-1],
+    )
+
+    with Session(pg_engine) as setup:
+        business = _business(setup)
+        setup.commit()
+        business_id = business.id
+
+    with Session(pg_engine) as winner, Session(pg_engine) as loser:
+        winner_result = deals.create_deal_with_product(
+            winner,
+            winner.get(Business, business_id),
+            product_name="Кеды",
+            qty=1,
+            unit_price_minor=500_000,
+        )
+        winner_product_id = winner_result.product.id
+        assert winner_result.product.cost_price_minor is None  # слепая зона открыта
+        winner_question_id = _open_question_id(winner, business_id, "product_cost")
+
+        committed: list[bool] = []
+
+        @sa.event.listens_for(loser, "before_flush")
+        def _commit_winner(session, flush_context, instances):
+            """Чужой коммит происходит после чтения опоздавшей и до её вставки."""
+            if not committed:
+                committed.append(True)
+                winner.commit()
+
+        try:
+            loser_result = deals.create_deal_with_product(
+                loser,
+                loser.get(Business, business_id),
+                product_name="Кеды",
+                qty=1,
+                unit_price_minor=500_000,
+                cost_price_minor=300_000,
+            )
+        finally:
+            sa.event.remove(loser, "before_flush", _commit_winner)
+        assert committed, "гонка не воспроизведена: победитель не успел зафиксироваться"
+        assert classified == [True], "ветка дубля не пройдена — гонки в тесте нет"
+        loser.commit()
+
+        # Опоздавшая работает с той же строкой, а не со своей.
+        assert loser_result.product.id == winner_product_id
+        assert loser_result.margin_minor == 200_000  # 5000 − 3000 руб в копейках
+
+    with Session(pg_engine) as check:
+        products = check.scalars(sa.select(Product).where(Product.business_id == business_id)).all()
+        assert len(products) == 1  # get-or-create, а не два товара с одним именем
+        # Слепая зона закрыта задним числом на чужой строке (FR-2)...
+        assert products[0].cost_price_minor == 300_000
+        # ...и вопрос победителя снят с очереди, а не занимает единственный слот (FR-8).
+        assert check.get(Question, winner_question_id).status is QuestionStatus.answered
+        deal_ids = check.scalars(sa.select(Deal.id).where(Deal.business_id == business_id)).all()
+        assert len(deal_ids) == 2  # обе сделки состоялись
+        lines = check.scalars(sa.select(DealLine).where(DealLine.business_id == business_id)).all()
+        assert {line.product_id for line in lines} == {winner_product_id}
+
+
+def test_fr1_get_or_create_recovery_requires_read_committed_on_postgres(pg_engine):
+    """Восстановление после гонки опирается на READ COMMITTED — здесь это видно.
+
+    Тест фиксирует не желаемое поведение, а ПРЕДУСЛОВИЕ: под снимком
+    (REPEATABLE READ) перечитывание не видит чужую зафиксированную строку,
+    возвращает `None` — и восстанавливать нечего, наружу уходит сырой
+    `IntegrityError`. Тот самый 500 из слоя входа, ради устранения которого фикс
+    и делался: он никуда не делся, он ушёл за границу применимости.
+
+    Ветка «перечитал, а пусто → `raise`» иначе не исполняется ни одним тестом,
+    а именно она делает уровень изоляции условием корректности, а не косметикой.
+    Второй раз в наборе снимок берётся намеренно (первый —
+    `test_fr13_concurrent_confirm_returns_domain_error_on_postgres`), и по той же
+    причине: убрать блокировки из уравнения и посмотреть, что стоит за ними.
+    Поменяют режим приложения на RR — этот тест останется зелёным, а вот
+    `test_fr1_concurrent_first_deals_share_one_product_on_postgres` покраснеет,
+    и разговор про изоляцию начнётся с факта, а не с воспоминания.
+    """
+    with Session(pg_engine) as setup:
+        business = _business(setup)
+        setup.commit()
+        business_id = business.id
+
+    snapshot_engine = pg_engine.execution_options(isolation_level="REPEATABLE READ")
+    with Session(snapshot_engine) as loser, Session(pg_engine) as winner:
+        loser_business = loser.get(Business, business_id)  # снимок взят до чужого коммита
+        deals.create_deal_with_product(
+            winner,
+            winner.get(Business, business_id),
+            product_name="Кеды",
+            qty=1,
+            unit_price_minor=500_000,
+        )
+        winner.commit()
+
+        with pytest.raises(sa.exc.IntegrityError):
+            deals.create_deal_with_product(
+                loser,
+                loser_business,
+                product_name="Кеды",
+                qty=1,
+                unit_price_minor=500_000,
+            )
+        loser.rollback()
+
+    with Session(pg_engine) as check:
+        products = check.scalars(sa.select(Product).where(Product.business_id == business_id)).all()
+        assert len(products) == 1  # уцелела строка победителя, и только она
+
+
+def _open_question_id(session: Session, business_id: int, entity: str) -> int:
+    question_id = session.scalar(
+        sa.select(Question.id).where(
+            Question.business_id == business_id,
+            Question.entity == entity,
+            Question.status.in_((QuestionStatus.pending, QuestionStatus.active)),
+        )
+    )
+    assert question_id is not None
+    return question_id
 
 
 def test_fr9_business_isolation_on_postgres(pg_session):

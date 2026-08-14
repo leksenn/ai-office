@@ -1,0 +1,8 @@
+interface:
+  display_name: "security-pass"
+  short_description: "Security-проход по коду закрытой итерации — этап 7 дорожной карты."
+policy:
+  # Только явный вызов: $security-pass или выбор через /skills.
+  # Скилл чинит найденное и выносит вердикт по итерации —
+  # запускать его должен владелец, а не совпадение слова «безопасность».
+  allow_implicit_invocation: false

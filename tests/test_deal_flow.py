@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from aioffice.models import Product, Signal, SignalUrgency, StockMovement
+from aioffice.models import Deal, Product, Signal, SignalUrgency, StockMovement
 from aioffice.services import deals, stock
 
 
@@ -138,6 +138,44 @@ def test_invalid_inputs_rejected(session, business, kwargs):
     """Граничные случаи входа: нули и отрицательные значения."""
     with pytest.raises(ValueError):
         deals.create_deal_with_product(session, business, product_name="X", **kwargs)
+
+
+def test_fr19_negative_initial_stock_rejected_before_any_side_effect(session, business):
+    """Знак `initial_stock` проверяется до первого побочного эффекта, а не у места использования.
+
+    Предусловие FR-19: с идемпотентностью строка `Deal` вставляется первой, и повтор
+    по ключу распознаётся раньше, чем дело дойдёт до начального остатка. Проверка,
+    стоящая ниже, дала бы на отрицательный остаток под уже использованным ключом
+    успешный повтор (200) вместо отказа (422) — два разных исхода для одного класса
+    невалидного тела.
+
+    Отказ проверяется не только фактом исключения: `test_invalid_inputs_rejected`
+    ловит его и при проверке внизу. Доказывает перенос именно отсутствие следов —
+    сделки нет, товара нет, движения нет, значит до побочных эффектов не дошло.
+
+    Отсутствие `Deal` проверяется первым и это не избыточность: под FR-19 порядок
+    операций меняется на «строка `Deal` вставляется первой, до товара и до движений».
+    После этого проверки на `Product` и `StockMovement` станут проходить и в случае,
+    когда валидация съехала между вставкой сделки и созданием товара, — то есть
+    ровно в том дефекте, ради которого тест написан.
+    """
+    with pytest.raises(ValueError):
+        deals.create_deal_with_product(
+            session,
+            business,
+            product_name="Термос",
+            qty=1,
+            unit_price_minor=100_000,
+            initial_stock=-2,
+        )
+    assert session.scalars(select(Deal)).all() == []
+    assert (
+        session.scalars(
+            select(Product).where(Product.business_id == business.id, Product.name == "Термос")
+        ).first()
+        is None
+    )
+    assert session.scalars(select(StockMovement)).all() == []
 
 
 def test_fr1_foreign_integrity_violation_not_taken_for_duplicate_product(session, business):

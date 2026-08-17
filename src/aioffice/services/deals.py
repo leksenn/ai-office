@@ -163,6 +163,15 @@ def create_deal_with_product(
         raise ValueError("Цена не может быть отрицательной")
     if cost_price_minor is not None and cost_price_minor < 0:
         raise ValueError("Закупочная цена не может быть отрицательной")
+    # Проверка стоит здесь, а не у места использования ниже, и это не косметика.
+    # С идемпотентностью (FR-19) строка `Deal` вставляется первой, и распознавание
+    # повтора происходит раньше, чем дело дойдёт до начального остатка. Проверка,
+    # оставленная ниже, превратила бы отрицательный остаток под уже использованным
+    # ключом в успешный повтор с ответом 200 вместо отказа 422 — два разных исхода
+    # для одного класса невалидного тела. Валидация аргументов целиком предшествует
+    # любому побочному эффекту.
+    if initial_stock is not None and initial_stock < 0:
+        raise ValueError("Начальный остаток не может быть отрицательным")
 
     currency = currency or business.currency
     if currency != business.currency:
@@ -181,11 +190,9 @@ def create_deal_with_product(
     )
 
     # Начальный остаток — только если остаток ещё неизвестен (FR-2).
-    if initial_stock is not None:
-        if initial_stock < 0:
-            raise ValueError("Начальный остаток не может быть отрицательным")
-        if stock.get_stock(session, business.id, product.id) is None:
-            stock.add_movement(session, business.id, product.id, initial_stock, "initial")
+    # Знак проверен выше, вместе с остальными аргументами.
+    if initial_stock is not None and stock.get_stock(session, business.id, product.id) is None:
+        stock.add_movement(session, business.id, product.id, initial_stock, "initial")
 
     deal = Deal(business_id=business.id, channel=channel)
     session.add(deal)

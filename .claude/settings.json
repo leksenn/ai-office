@@ -4,14 +4,14 @@
     "deny": [
       "Read(./.env)",
       "Read(./.env.*)",
-      "Write(./.env)",
-      "Write(./.env.*)",
+      "Edit(./.env)",
+      "Edit(./.env.*)",
       "Read(./secrets/**)",
       "Bash(alembic downgrade*)",
       "Bash(docker compose down -v*)"
     ],
     "ask": [
-      "Write(./alembic/versions/**)",
+      "Edit(./alembic/versions/**)",
       "Bash(alembic upgrade*)",
       "Bash(alembic revision*)",
       "Bash(git push*)",

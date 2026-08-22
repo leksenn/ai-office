@@ -1,0 +1,93 @@
+canon:
+  id: aioffice-architecture
+  version: '2.0'
+  source: docs/architecture-vnext.md
+  updated: '2026-08-22'
+  normative: true
+must_read_before:
+  architecture_task:
+  - docs/state.md
+  - ITERATION
+  - docs/architecture-vnext.md
+  - relevant SPEC
+  - relevant docs/core-roles.md
+  - docs/workflow.md
+core_invariants:
+- id: AO-P01
+  label: business-facts-over-model-opinions
+  level: MUST
+- id: AO-P02
+  label: deterministic-before-probabilistic
+  level: MUST
+- id: AO-P03
+  label: evidence-before-trust
+  level: MUST
+- id: AO-P04
+  label: independence-means-different-failure-modes
+  level: MUST
+- id: AO-P05
+  label: consensus-is-not-truth
+  level: MUST
+- id: AO-P06
+  label: collective-intelligence-is-escalation
+  level: MUST
+- id: AO-P07
+  label: communication-is-not-business-state
+  level: MUST
+- id: AO-P08
+  label: memory-before-repeat-retrieval
+  level: MUST
+- id: AO-P09
+  label: reasoning-has-budget-and-stop-condition
+  level: MUST
+- id: AO-P10
+  label: policy-outside-reasoning
+  level: MUST
+- id: AO-P11
+  label: blast-radius-infrastructure-enforced
+  level: MUST
+- id: AO-P12
+  label: learning-requires-promotion-gate
+  level: MUST
+- id: AO-P13
+  label: final-output-requires-verification-policy
+  level: MUST
+- id: AO-P14
+  label: reliability-under-controlled-cost
+  level: MUST
+planes:
+  business_state:
+    authority: factual
+    model_opinion_allowed: false
+  event_bus:
+    authority: factual
+    recommendation_allowed: false
+  agent_communication_bus:
+    authority: deliberative
+    direct_state_write: false
+  collective_decision_engine:
+    authority: synthesis
+    bypass_policy: false
+  action_layer:
+    authority: side_effects
+    policy_check_required: true
+decision_assurance_levels:
+  DAL-0: deterministic
+  DAL-1: solo-self-check
+  DAL-2: independent-verification
+  DAL-3: small-panel-arbiter
+  DAL-4: collective-research-swarm
+  DAL-5: human-or-professional-authority
+output_lifecycle:
+- DRAFT
+- CHECKED
+- VERIFIED
+- APPROVED
+- COMMITTED
+forbidden:
+- reasoning-direct-to-critical-side-effect
+- consensus-as-source-of-truth
+- agent-memory-as-business-fact
+- silent-production-self-modification
+- unrestricted-shared-agent-write-access
+- architecture-change-without-spec

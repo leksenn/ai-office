@@ -101,3 +101,27 @@ trust_level = "trusted"
 Тесты модуля 1 идут на SQLite in-memory, целевая СУБД — PostgreSQL.
 Ограничения уровня СУБД обязаны быть перепроверены на Postgres (testcontainers)
 до итерации 3. Зелёный тест на SQLite не доказывает корректность на Postgres.
+
+## AIOffice vNext — обязательный канон
+
+`docs/architecture-vnext.md` — архитектурный source of truth.
+`docs/aioffice-canon-index.yaml` — компактный машинно-читаемый индекс,
+но не отдельный источник истины.
+
+Перед задачами, затрагивающими архитектуру, SPEC, профессии, Skills,
+workflows, agents, verification, memory, policy, connectors или AgentRuntime:
+
+1. прочитать `docs/state.md`;
+2. прочитать `ITERATION`;
+3. прочитать `docs/aioffice-canon-index.yaml`;
+4. прочитать `docs/architecture-vnext.md`;
+5. прочитать релевантный SPEC;
+6. прочитать релевантные разделы `docs/core-roles.md`;
+7. прочитать `docs/workflow.md`.
+
+vNext задаёт целевую архитектуру.
+Не мигрировать существующий runtime только потому, что он отличается от vNext.
+Миграция требует отдельного одобренного SPEC.
+
+При конфликте канона, SPEC или legacy-инвариантов не выбирать трактовку
+самостоятельно — поднять конфликт владельцу/архитектору.

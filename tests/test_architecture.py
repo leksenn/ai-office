@@ -15,6 +15,7 @@ from aioffice.models import Base
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "aioffice"
 TESTS = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 # ---------- FR-9: business_id в каждой таблице (мультитенантность) ----------
@@ -140,3 +141,28 @@ def test_no_obvious_secrets_in_sources():
             if marker in text and f.name != "test_architecture.py":
                 violations.append(f"{f.name}: {marker}")
     assert violations == [], f"Похоже на ключ в коде: {violations}"
+
+
+# ---------- vNext canon: Markdown is the source, YAML is its guarded projection ----------
+
+SECTION_31_HEADING = "# 31. Machine-readable invariant index"
+PROJECTION_BEGIN = "# BEGIN SECTION 31 PROJECTION"
+PROJECTION_END = "# END SECTION 31 PROJECTION"
+
+
+def _section_31_projection() -> str:
+    architecture = (REPO_ROOT / "docs" / "architecture-vnext.md").read_text(encoding="utf-8")
+    section = architecture.split(SECTION_31_HEADING, maxsplit=1)[1]
+    return section.split("```yaml", maxsplit=1)[1].split("```", maxsplit=1)[0].strip()
+
+
+def _standalone_projection() -> str:
+    index = (REPO_ROOT / "docs" / "aioffice-canon-index.yaml").read_text(encoding="utf-8")
+    return index.split(PROJECTION_BEGIN, maxsplit=1)[1].split(PROJECTION_END, maxsplit=1)[0].strip()
+
+
+def test_vnext_canon_yaml_projection_matches_markdown_section_31():
+    """The standalone YAML is an exact projection, never a second source of truth."""
+    assert _standalone_projection() == _section_31_projection(), (
+        "docs/aioffice-canon-index.yaml drifted from docs/architecture-vnext.md section 31"
+    )

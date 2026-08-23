@@ -45,11 +45,13 @@ canonical_path: "docs/architecture-vnext.md"
 Для новых архитектурных решений действует следующий порядок:
 
 1. `docs/architecture-vnext.md` — целевая архитектура и настоящий канон;
-2. `docs/state.md` — что реально реализовано и доказано сейчас;
-3. `ITERATION` — текущая итерация;
-4. одобренный `SPEC-*` — разрешённый объём конкретной реализации;
-5. `docs/core-roles.md` — доменные инварианты, если настоящий документ явно их не пересматривает;
-6. `docs/workflow.md` — процесс разработки и проверки.
+2. `docs/vnext-compatibility-map.md` — канонический порядок миграции и решения
+   `KEEP / ADAPT / DEPRECATE / MISSING`;
+3. `docs/state.md` — что реально реализовано и доказано сейчас;
+4. `ITERATION` — текущая итерация;
+5. одобренный `SPEC-*` — разрешённый объём конкретной реализации;
+6. `docs/core-roles.md` — доменные инварианты, если настоящий документ явно их не пересматривает;
+7. `docs/workflow.md` — процесс разработки и проверки.
 
 **MUST:** существующий runtime не переписывается автоматически «под новый канон». Любая миграция начинается отдельным SPEC.
 
@@ -1763,6 +1765,8 @@ canon:
   id: aioffice-architecture
   version: "2.0"
   source: docs/architecture-vnext.md
+  updated: "2026-08-22"
+  normative: true
 
 core_invariants:
   - id: AO-P01

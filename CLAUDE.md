@@ -86,10 +86,11 @@ verification, memory, policy, connectors или AgentRuntime, обязатель
 2. `ITERATION`
 3. `docs/aioffice-canon-index.yaml`
 4. `docs/architecture-vnext.md`
-5. `docs/vnext-compatibility-map.md` для migration-sequencing
-6. релевантный SPEC
-7. релевантные разделы `docs/core-roles.md`
-8. `docs/workflow.md`
+5. `docs/operational-contracts-v2.1.md`
+6. `docs/vnext-compatibility-map.md` для migration-sequencing
+7. релевантный SPEC
+8. релевантные разделы `docs/core-roles.md`
+9. `docs/workflow.md`
 
 vNext задаёт целевую архитектуру, но не разрешает автоматически
 переписывать существующий runtime. Любая миграция требует отдельного SPEC.

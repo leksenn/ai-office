@@ -107,12 +107,22 @@ forbidden:
   - architecture-change-without-spec
 # END SECTION 31 PROJECTION
 
+# Operational refinement; the parent v2.0 projection above remains unchanged.
+operational_contracts:
+  id: aioffice-operational-contracts
+  version: "2.1"
+  source: docs/operational-contracts-v2.1.md
+  parent: docs/architecture-vnext.md
+  status: proposed-for-review
+  normative: false
+
 # Harness reading order; intentionally outside the canonical projection above.
 must_read_before:
   architecture_task:
     - docs/state.md
     - ITERATION
     - docs/architecture-vnext.md
+    - docs/operational-contracts-v2.1.md
     - docs/vnext-compatibility-map.md
     - relevant SPEC
     - relevant docs/core-roles.md

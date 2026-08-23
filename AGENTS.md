@@ -121,10 +121,11 @@ workflows, agents, verification, memory, policy, connectors или AgentRuntime:
 2. прочитать `ITERATION`;
 3. прочитать `docs/aioffice-canon-index.yaml`;
 4. прочитать `docs/architecture-vnext.md`;
-5. прочитать `docs/vnext-compatibility-map.md` для migration-sequencing;
-6. прочитать релевантный SPEC;
-7. прочитать релевантные разделы `docs/core-roles.md`;
-8. прочитать `docs/workflow.md`.
+5. прочитать `docs/operational-contracts-v2.1.md`;
+6. прочитать `docs/vnext-compatibility-map.md` для migration-sequencing;
+7. прочитать релевантный SPEC;
+8. прочитать релевантные разделы `docs/core-roles.md`;
+9. прочитать `docs/workflow.md`.
 
 vNext задаёт целевую архитектуру.
 Не мигрировать существующий runtime только потому, что он отличается от vNext.

@@ -1,12 +1,23 @@
 ---
 contract_set_id: aioffice-operational-contracts
 version: "2.1"
-status: proposed-for-review
-updated: "2026-08-23"
-normative: false
+status: approved
+updated: "2026-08-24"
+normative: true
 intended_normative: true
 parent_canon: "docs/architecture-vnext.md@2.0"
 migration_sequence: "docs/vnext-compatibility-map.md"
+approval:
+  independent_review:
+    reviewer: "Codex (independent reviewer)"
+    review_date: "2026-08-24"
+    reviewed_head: "f7745954279f5eee1a3df1f67911041c07fcc39c"
+    verdict: APPROVE
+    review_ref: "docs/reviews/operational-contracts-v2.1-review.md"
+  owner_approval:
+    role: owner
+    verdict: APPROVE
+    date: "2026-08-24"
 ---
 
 # AIOffice Operational Contracts v2.1

@@ -113,8 +113,9 @@ operational_contracts:
   version: "2.1"
   source: docs/operational-contracts-v2.1.md
   parent: docs/architecture-vnext.md
-  status: proposed-for-review
-  normative: false
+  status: approved
+  normative: true
+  review_ref: docs/reviews/operational-contracts-v2.1-review.md
 
 # Harness reading order; intentionally outside the canonical projection above.
 must_read_before:

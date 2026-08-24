@@ -2,7 +2,7 @@
 canon_id: aioffice-architecture
 version: "2.0"
 status: adopted-controlled-migration
-updated: "2026-08-22"
+updated: "2026-08-24"
 normative: true
 primary_audience:
   - owner
@@ -45,13 +45,16 @@ canonical_path: "docs/architecture-vnext.md"
 Для новых архитектурных решений действует следующий порядок:
 
 1. `docs/architecture-vnext.md` — целевая архитектура и настоящий канон;
-2. `docs/vnext-compatibility-map.md` — канонический порядок миграции и решения
-   `KEEP / ADAPT / DEPRECATE / MISSING`;
-3. `docs/state.md` — что реально реализовано и доказано сейчас;
-4. `ITERATION` — текущая итерация;
-5. одобренный `SPEC-*` — разрешённый объём конкретной реализации;
-6. `docs/core-roles.md` — доменные инварианты, если настоящий документ явно их не пересматривает;
-7. `docs/workflow.md` — процесс разработки и проверки.
+2. `docs/operational-contracts-v2.1.md` — нормативный операционный слой над этим каноном;
+   уточняет исполнение принятых границ и не пересматривает их;
+3. `docs/vnext-compatibility-map.md` — канонический порядок миграции и решения
+   `KEEP / ADAPT / DEPRECATE / MISSING`; остаётся единственным authority по
+   migration sequencing, и операционный слой выше через его gates не перескакивает;
+4. `docs/state.md` — что реально реализовано и доказано сейчас;
+5. `ITERATION` — текущая итерация;
+6. одобренный `SPEC-*` — разрешённый объём конкретной реализации;
+7. `docs/core-roles.md` — доменные инварианты, если настоящий документ явно их не пересматривает;
+8. `docs/workflow.md` — процесс разработки и проверки.
 
 **MUST:** существующий runtime не переписывается автоматически «под новый канон». Любая миграция начинается отдельным SPEC.
 
